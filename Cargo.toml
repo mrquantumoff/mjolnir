@@ -10,7 +10,7 @@ license = "BSD-2-Clause"
 default = ["self-update"]
 # `mjolnir update`, which replaces the binary with the latest GitHub release.
 # Packagers turn it off so the package manager owns the binary.
-self-update = ["dep:p256"]
+self-update = ["dep:p256", "dep:ml-dsa"]
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
@@ -43,6 +43,8 @@ aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 chacha20 = { version = "0.9", features = ["zeroize"] }
 poly1305 = { version = "0.8", features = ["zeroize"] }
 polyval = { version = "0.6", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["pkcs8"], optional = true }
 
 [profile.release]
 lto = "thin"

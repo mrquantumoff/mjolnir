@@ -13,7 +13,12 @@ state, and the Diffie-Hellman results and key-derivation temporaries pass
 through its stack. That chaining key only derives snow's transport keys,
 which mjolnir never uses. The session secret travels under ephemeral
 Diffie-Hellman keys, so recorded traffic stays private even if both static
-keys later leak. Every chunk is authenticated together with the session,
+keys later leak. Each handshake also runs an ML-KEM-768 exchange, and the
+session keys are derived from both its secret and the Diffie-Hellman one,
+so recorded traffic also stays private against a future quantum computer
+unless ML-KEM-768 is broken too. The pinned keys stay X25519: a quantum
+attacker who could forge them would have to do so during the handshake,
+and could not use that to read sessions recorded earlier. Every chunk is authenticated together with the session,
 file, and chunk index, so a chunk cannot be altered, replayed into another
 session, or moved to another offset. The manifest and every control message
 are encrypted and authenticated too.

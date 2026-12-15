@@ -1,4 +1,4 @@
-# Mjolnir protocol, version 2
+# Mjolnir protocol, version 3
 
 Mjolnir moves large files between two hosts over N parallel TCP connections.
 Files are split into fixed-size chunks (the sender picks the size). Each chunk
@@ -22,7 +22,7 @@ A receiver serves one transfer at a time and stops after one transfer
 completes, or with `recv --keep-listening` waits for the next sender. It
 runs each incoming handshake on its own thread (at most 256 at once; connections beyond that are closed at once) and requires the preamble and Noise message 1 to arrive within 10
 seconds, so a peer that trickles bytes cannot hold up a real sender.
-The receiver reads 96 bytes for message 1, its size in IK with an empty payload; anything else fails to decrypt. Message 1 can be
+The receiver reads at most 1280 bytes for message 1, its size in IK with an ML-KEM-768 encapsulation key as payload; anything else fails to decrypt. A 96-byte message 1, the size version 2 used, is reported as a sender running mjolnir 0.4 or older. Message 1 can be
 replayed, and the receiver answers a replay like the original, so a
 finished handshake does not prove the sender is live; its `Confirm` does,
 because only the real sender can seal it. Each handshake thread therefore
@@ -76,16 +76,25 @@ key schedule but run their own protocol; see [TUNNEL.md](TUNNEL.md).
 The first connection must be the control connection. Data connections are
 accepted only after the control handshake has finished.
 
-## Control handshake (Noise IK)
+## Control handshake (Noise IK with ML-KEM)
 
 The control connection runs `Noise_IK_25519_ChaChaPoly_SHA256` with prologue
-`mjolnir v2`. The sender is the initiator and already knows the receiver's
-static public key. Each Noise message is framed with a length:
+`mjolnir v3`, and carries an ML-KEM-768 (FIPS 203) exchange in the
+handshake payloads. The sender is the initiator and already knows the
+receiver's static public key. Each Noise message is framed with a length:
 
 ```
-S -> R : u16 len | Noise msg 1   (-> e, es, s, ss)   payload empty
-R -> S : u16 len | Noise msg 2   (<- e, ee, se)      payload = master (32 random bytes)
+S -> R : u16 len | Noise msg 1   (-> e, es, s, ss)   payload = ek (1184 bytes)
+R -> S : u16 len | Noise msg 2   (<- e, ee, se)      payload = ct (1088 bytes) | master (32 random bytes)
 ```
+
+`ek` is a fresh ML-KEM-768 encapsulation key the sender makes for this
+handshake alone. The receiver checks the sender's static key first, and
+only then validates `ek`, as FIPS 203 requires, and encapsulates to it,
+which yields the ciphertext `ct` and a 32-byte shared secret `kem_ss`. The
+sender decapsulates `ct` to the same `kem_ss`. Both payloads are encrypted
+and bound to the handshake hash, so `ek` and `ct` cannot be swapped by
+anyone in the path.
 
 After message 1 the receiver knows the sender's static key. If that key is
 not authorized, the receiver closes the connection without replying and
@@ -100,13 +109,20 @@ secret even if both static private keys later leak (forward secrecy). A
 replayed message 1 gets the attacker nothing, because reading message 2
 needs the sender's ephemeral private key.
 
+X25519 alone falls to a quantum computer, so traffic recorded today could
+be read once one exists. `kem_ss` is secret under ML-KEM, which is meant to
+resist quantum attacks, and the keys below are derived from both secrets:
+recorded sessions stay private as long as either X25519 or ML-KEM-768
+holds. The static keys stay X25519. They only authenticate a handshake while it
+runs, so breaking them later does not expose a recorded session.
+
 Noise transport mode is not used after the handshake: its 65535-byte message
 limit is too small for large `Have` bitmaps. Instead both sides derive their
-own keys from `master`, bound to the handshake transcript:
+own keys from `master` and `kem_ss`, bound to the handshake transcript:
 
 ```
 h    = Noise handshake hash after message 2
-PRK  = HKDF-SHA256-Extract(salt = h, ikm = master)
+PRK  = HKDF-SHA256-Extract(salt = h, ikm = master | kem_ss)
 E(l) = HKDF-SHA256-Expand(PRK, info = l, 32 bytes)
 ```
 

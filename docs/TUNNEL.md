@@ -160,9 +160,9 @@ kind 0 or 1, logs the mistake and closes the connection.
 
 ### Handshake and keys
 
-The control connection runs `Noise_IK_25519_ChaChaPoly_SHA256` exactly as a
-transfer does, with the client as initiator, but with the prologue
-`mjolnir tunnel v1`. A handshake made for a transfer therefore never opens a
+The control connection runs `Noise_IK_25519_ChaChaPoly_SHA256` with the
+ML-KEM-768 exchange exactly as a transfer does, with the client as
+initiator, but with the prologue `mjolnir tunnel v2`. A handshake made for a transfer therefore never opens a
 tunnel session, nor the reverse. The server rejects unknown keys silently.
 
 A connection's whole handshake has one deadline: 10 seconds from accept to

@@ -131,9 +131,10 @@ service; see [Running as a Windows service](SERVICE.md).
 
 ## How it works
 
-The sender opens a control connection and runs a Noise IK handshake. The
-receiver checks the sender's static key against its allowed list before it
-replies, and its reply carries a fresh random secret that both sides feed
+The sender opens a control connection and runs a Noise IK handshake that
+also carries an ML-KEM-768 exchange. The receiver checks the sender's static
+key against its allowed list before it replies, and its reply carries a
+fresh random secret that both sides feed, with the ML-KEM shared secret,
 through HKDF, bound to the handshake transcript, to derive every session
 key. The sender offers a manifest; the receiver answers with a bitmap of the
 chunks it already holds from an earlier attempt. The sender then opens N data

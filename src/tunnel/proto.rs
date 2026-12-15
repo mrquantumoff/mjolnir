@@ -12,7 +12,7 @@ use crate::crypto::{Cipher, CipherState, SessionKeys, TAG_LEN};
 
 /// The Noise prologue of a tunnel session. It differs from a transfer's, so
 /// a handshake made for one can never open a session of the other.
-pub const PROLOGUE: &[u8] = b"mjolnir tunnel v1";
+pub const PROLOGUE: &[u8] = b"mjolnir tunnel v2";
 
 /// Tunnel control messages. Variant order is the postcard tag.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1820,6 +1820,9 @@ fn recording_proxy(
     (addr, recorded)
 }
 
+/// A connection's preamble (6), message 1's length prefix (2), and message 1.
+const PREAMBLE_AND_MSG1: usize = 6 + 2 + mjolnir::crypto::NOISE_MSG1_MAX;
+
 #[test]
 fn a_silent_replayed_handshake_does_not_hold_the_receiver() {
     use std::io::Write;
@@ -1831,11 +1834,11 @@ fn a_silent_replayed_handshake_does_not_hold_the_receiver() {
 
     let first = TempDir::new().unwrap();
     let rx = start(recv_config(rk.clone(), vec![spub], first.path()));
-    let (proxy, recorded) = recording_proxy(rx.addr, 6 + 2 + 96);
+    let (proxy, recorded) = recording_proxy(rx.addr, PREAMBLE_AND_MSG1);
     Send::to(sk.clone(), rpub).run(proxy, &[&file]).unwrap();
     rx.join().unwrap();
     let preamble_and_msg1 = recorded.lock().unwrap().clone();
-    assert_eq!(preamble_and_msg1.len(), 104);
+    assert_eq!(preamble_and_msg1.len(), PREAMBLE_AND_MSG1);
 
     let second = TempDir::new().unwrap();
     let rx = start(recv_config(rk, vec![spub], second.path()));
@@ -1872,7 +1875,7 @@ fn a_replayed_handshake_cannot_make_the_receiver_buffer_a_large_message() {
 
     let first = TempDir::new().unwrap();
     let rx = start(recv_config(rk.clone(), vec![spub], first.path()));
-    let (proxy, recorded) = recording_proxy(rx.addr, 6 + 2 + 96);
+    let (proxy, recorded) = recording_proxy(rx.addr, PREAMBLE_AND_MSG1);
     Send::to(sk.clone(), rpub).run(proxy, &[&file]).unwrap();
     rx.join().unwrap();
     let msg1 = recorded.lock().unwrap().clone();
@@ -1962,7 +1965,7 @@ fn a_replay_loop_never_takes_the_session_from_a_real_sender() {
 
     let first = TempDir::new().unwrap();
     let rx = start(recv_config(rk.clone(), vec![spub], first.path()));
-    let (proxy, recorded) = recording_proxy(rx.addr, 6 + 2 + 96);
+    let (proxy, recorded) = recording_proxy(rx.addr, PREAMBLE_AND_MSG1);
     Send::to(sk.clone(), rpub).run(proxy, &[&file]).unwrap();
     rx.join().unwrap();
     let msg1 = recorded.lock().unwrap().clone();

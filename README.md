@@ -98,8 +98,10 @@ Linux, run the same commands from a systemd unit. Both are in
 ## Security
 
 Keys are pinned in the WireGuard and SSH style: no certificates, no trust
-on first use. The handshake is `Noise_IK_25519_ChaChaPoly_SHA256`, so
-recorded traffic stays private even if both static keys later leak. Every
+on first use. The handshake is `Noise_IK_25519_ChaChaPoly_SHA256` with an
+ML-KEM-768 exchange mixed into the session keys, so recorded traffic stays
+private even if both static keys later leak, and against a future quantum
+computer. Every
 chunk is authenticated together with its session, file, and offset. An
 authorized sender is trusted with the output folder, so do not receive
 into a folder other users can write to. Details are in

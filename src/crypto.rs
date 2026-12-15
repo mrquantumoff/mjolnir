@@ -9,6 +9,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use ml_kem::{
+    Decapsulate, DecapsulationKey768, Encapsulate, EncapsulationKey768, Kem, KeyExport, MlKem768,
+    TryKeyInit,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
@@ -18,11 +22,17 @@ use crate::keys::{PrivateKey, PublicKey};
 mod noise;
 
 const NOISE_PARAMS: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"mjolnir v2";
+const PROLOGUE: &[u8] = b"mjolnir v3";
 const NOISE_MAX: usize = 65535;
-/// IK message 1 with an empty payload: `e` (32), encrypted `s` (32 + 16),
-/// and the empty payload's tag (16).
-const IK_MSG1_LEN: usize = 96;
+/// An ML-KEM-768 encapsulation key, message 1's payload.
+const KEM_EK_LEN: usize = 1184;
+/// An ML-KEM-768 ciphertext, which opens message 2's payload.
+const KEM_CT_LEN: usize = 1088;
+/// IK message 1: `e` (32), encrypted `s` (32 + 16), and the encrypted
+/// encapsulation key (1184 + 16).
+const IK_MSG1_LEN: usize = 32 + 48 + KEM_EK_LEN + TAG_LEN;
+/// IK message 1 of protocol version 2, whose payload was empty.
+const V2_MSG1_LEN: usize = 96;
 
 pub const TAG_LEN: usize = 16;
 /// Bytes of BLAKE3 kept per chunk.
@@ -57,7 +67,7 @@ impl FileHasher {
 
 /// The message the sender shows when the receiver closed during the handshake.
 pub const REJECTED: &str = "the receiver rejected the handshake (this sender's key is not authorized, \
-     or --peer is not the receiver's public key)";
+     --peer is not the receiver's public key, or the receiver runs mjolnir 0.4 or older)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Cipher {
@@ -198,8 +208,9 @@ impl CipherState {
     }
 }
 
-/// Everything both peers derive from `master` and the handshake hash. The
-/// keys are zeroed when it is dropped.
+/// Everything both peers derive from the handshake hash and the input key
+/// material, `master | ML-KEM shared secret`. The keys are zeroed when it is
+/// dropped.
 pub struct SessionKeys {
     pub ctrl_s2r: [u8; 32],
     pub ctrl_r2s: [u8; 32],
@@ -219,8 +230,8 @@ impl Drop for SessionKeys {
 }
 
 impl SessionKeys {
-    pub fn derive(handshake_hash: &[u8], master: &[u8; 32]) -> Self {
-        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(handshake_hash), master);
+    pub fn derive(handshake_hash: &[u8], ikm: &[u8]) -> Self {
+        let (mut prk, _) = Hkdf::<Sha256>::extract(Some(handshake_hash), ikm);
         let mut keys = SessionKeys {
             ctrl_s2r: [0; 32],
             ctrl_r2s: [0; 32],
@@ -305,9 +316,24 @@ fn read_noise(r: &mut impl Read, max: usize) -> Result<Vec<u8>> {
     Ok(msg)
 }
 
+/// The input key material: the master secret, then the ML-KEM shared
+/// secret, so the session keys stay secret while either X25519 or ML-KEM
+/// holds.
+fn hybrid_ikm(master: &[u8], kem_secret: &mut [u8]) -> Zeroizing<[u8; 64]> {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(master);
+    ikm[32..].copy_from_slice(kem_secret);
+    kem_secret.zeroize();
+    ikm
+}
+
 /// The initiator's half-finished handshake, for callers that do their own
-/// I/O (the tunnel runs over async sockets).
-pub struct Initiator(snow::HandshakeState);
+/// I/O (the tunnel runs over async sockets). The ML-KEM decapsulation key
+/// wipes itself when dropped.
+pub struct Initiator {
+    hs: snow::HandshakeState,
+    kem: DecapsulationKey768,
+}
 
 impl Initiator {
     /// Builds Noise message 1 (without its length prefix).
@@ -321,24 +347,34 @@ impl Initiator {
             .remote_public_key(&remote.0)?
             .prologue(prologue)?
             .build_initiator()?;
+        let (kem, ek) = MlKem768::generate_keypair();
         let mut buf = vec![0u8; NOISE_MAX];
-        let n = hs.write_message(&[], &mut buf)?;
+        let n = hs.write_message(&ek.to_bytes(), &mut buf)?;
         buf.truncate(n);
-        Ok((Initiator(hs), buf))
+        Ok((Initiator { hs, kem }, buf))
     }
 
     /// Reads Noise message 2 and derives the session keys.
     pub fn finish(mut self, msg2: &[u8]) -> Result<SessionKeys> {
-        // Message 2's payload, the master secret, is decrypted into `buf`.
+        // Message 2's payload, the ML-KEM ciphertext and the master secret,
+        // is decrypted into `buf`.
         let mut buf = Zeroizing::new(vec![0u8; NOISE_MAX]);
         let n = self
-            .0
+            .hs
             .read_message(msg2, &mut buf)
             .context("Noise message 2 did not authenticate")?;
-        ensure!(n == 32, "Noise message 2 payload is {n} bytes, expected 32");
-        let mut master = Zeroizing::new([0u8; 32]);
-        master.copy_from_slice(&buf[..32]);
-        Ok(SessionKeys::derive(self.0.get_handshake_hash(), &master))
+        ensure!(
+            n == KEM_CT_LEN + 32,
+            "Noise message 2 payload is {n} bytes, expected {}",
+            KEM_CT_LEN + 32
+        );
+        let (ct, master) = buf[..n].split_at(KEM_CT_LEN);
+        let mut kem_secret = self
+            .kem
+            .decapsulate_slice(ct)
+            .expect("the ciphertext has ML-KEM-768's length");
+        let ikm = hybrid_ikm(master, &mut kem_secret);
+        Ok(SessionKeys::derive(self.hs.get_handshake_hash(), &*ikm))
     }
 }
 
@@ -355,6 +391,10 @@ pub fn respond(
         .local_private_key(local.as_bytes())?
         .prologue(prologue)?
         .build_responder()?;
+    ensure!(
+        msg1.len() != V2_MSG1_LEN,
+        "the sender runs mjolnir 0.4 or older, which this version cannot talk to"
+    );
     let mut buf = vec![0u8; NOISE_MAX];
     let n = hs.read_message(msg1, &mut buf).map_err(|_| {
         anyhow!(
@@ -368,14 +408,19 @@ pub fn respond(
     if !authorized.contains(&peer) {
         bail!("sender key {peer} is not authorized");
     }
-    ensure!(n == 0, "Noise message 1 payload must be empty");
-    let mut master = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *master).map_err(|e| anyhow!("OS random number generator: {e}"))?;
-    let n = hs.write_message(&*master, &mut buf)?;
+    let ek = EncapsulationKey768::new_from_slice(&buf[..n])
+        .map_err(|_| anyhow!("Noise message 1 carried no valid ML-KEM-768 encapsulation key"))?;
+    let (ct, mut kem_secret) = ek.encapsulate();
+    let mut payload = Zeroizing::new([0u8; KEM_CT_LEN + 32]);
+    payload[..KEM_CT_LEN].copy_from_slice(&ct);
+    let master = &mut payload[KEM_CT_LEN..];
+    getrandom::fill(master).map_err(|e| anyhow!("OS random number generator: {e}"))?;
+    let ikm = hybrid_ikm(master, &mut kem_secret);
+    let n = hs.write_message(&*payload, &mut buf)?;
     buf.truncate(n);
     Ok((
         buf,
-        SessionKeys::derive(hs.get_handshake_hash(), &master),
+        SessionKeys::derive(hs.get_handshake_hash(), &*ikm),
         peer,
     ))
 }
@@ -478,6 +523,37 @@ mod tests {
                 .to_string()
                 .contains("did not decrypt")
         );
+    }
+
+    #[test]
+    fn version_2_sender_is_named() {
+        let r = PrivateKey::generate();
+        let err = respond(&[0u8; V2_MSG1_LEN], &r, &[], PROLOGUE)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("0.4 or older"), "{err}");
+    }
+
+    /// FIPS 203 rejects an encapsulation key whose coefficients are not
+    /// reduced mod q; all 0xFF bytes encode 4095 > 3329.
+    #[test]
+    fn invalid_encapsulation_key_is_an_error() {
+        let (s, r) = (PrivateKey::generate(), PrivateKey::generate());
+        let mut hs = builder()
+            .local_private_key(s.as_bytes())
+            .unwrap()
+            .remote_public_key(&r.public_key().0)
+            .unwrap()
+            .prologue(PROLOGUE)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut msg1 = vec![0u8; NOISE_MAX];
+        let n = hs.write_message(&[0xFF; KEM_EK_LEN], &mut msg1).unwrap();
+        let err = respond(&msg1[..n], &r, &[s.public_key()], PROLOGUE)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("ML-KEM"), "{err}");
     }
 
     /// The schedule must stay `HKDF(salt = handshake hash, ikm = master)`
