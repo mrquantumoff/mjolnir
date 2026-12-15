@@ -15,6 +15,8 @@ permissions:
 
 # Pinned the same way as in ci.yml.
 
+concurrency: audit-fix
+
 jobs:
   fix:
     name: Update flagged dependencies
@@ -27,6 +29,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: master
+          # The tests run build scripts from the updated dependencies; only
+          # the push step gets the token.
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
         with:
@@ -34,7 +39,11 @@ jobs:
 
       - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
         with:
-          tool: cargo-deny@0.20.2,cargo-edit@0.13.14
+          tool: cargo-deny@0.20.2
+
+      # install-action has no cargo-edit build, so it compiles from crates.io.
+      - name: Install cargo-edit
+        run: cargo install cargo-edit@0.13.14 --locked
 
       - name: Update and bump
         id: fix
@@ -58,11 +67,9 @@ jobs:
         run: |
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
           branch="audit-fix/v$version"
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-            echo "$branch already exists; leaving it alone"
-            exit 0
-          fi
-          git push origin "HEAD:refs/heads/$branch"
+          # The branch belongs to this workflow, so a rerun overwrites it.
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/$branch"
           {
             git log -1 --format=%b HEAD~1
             echo
@@ -73,6 +80,10 @@ jobs:
             echo "git push origin v$version"
             echo '```'
           } > "$RUNNER_TEMP/body.md"
+          if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "a pull request from $branch is open; the push updated it"
+            exit 0
+          fi
           gh pr create --base master --head "$branch" \
             --title "$(git log -1 --format=%s HEAD~1), bump to $version" \
             --body-file "$RUNNER_TEMP/body.md"

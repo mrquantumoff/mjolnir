@@ -106,6 +106,12 @@ cargo set-version --bump "$bump"
 new="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
 sed -i "s/v${old//./\\.}\$/v$new/" docs/RELEASING.md
 sed -i "s/| v${old//./\\.} ([A-Z][a-z]* [0-9]*) |/| v$new ($(LC_ALL=C date -u '+%b %Y')) |/" docs/prior-art.md
+for doc in docs/RELEASING.md docs/prior-art.md; do
+    if ! grep -q "v$new" "$doc"; then
+        echo "audit-fix: $doc does not hold v$old where expected; bump it by hand" >&2
+        exit 1
+    fi
+done
 git commit -q -m "Bump the version to $new" -- Cargo.toml Cargo.lock docs/RELEASING.md docs/prior-art.md
 
 echo "audit-fix: updated past ${ids[*]} and bumped $old to $new"
