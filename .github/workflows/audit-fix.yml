@@ -1,0 +1,78 @@
+name: Audit fix
+
+# When the audit fails on master, scripts/audit-fix.sh updates the flagged
+# dependencies and bumps the version, and this opens a pull request with
+# the two commits. Tagging the release after the merge stays manual.
+on:
+  workflow_run:
+    workflows: [Audit]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Pinned the same way as in ci.yml.
+
+jobs:
+  fix:
+    name: Update flagged dependencies
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+        with:
+          toolchain: 1.98.1
+
+      - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        with:
+          tool: cargo-deny@0.20.2,cargo-edit@0.13.14
+
+      - name: Update and bump
+        id: fix
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          before="$(git rev-parse HEAD)"
+          scripts/audit-fix.sh
+          if [ "$(git rev-parse HEAD)" = "$before" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The pull request comes from GITHUB_TOKEN, so it does not start
+      # audit.yml; the script already ran cargo deny and the tests.
+      - name: Open a pull request
+        if: steps.fix.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          branch="audit-fix/v$version"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch already exists; leaving it alone"
+            exit 0
+          fi
+          git push origin "HEAD:refs/heads/$branch"
+          {
+            git log -1 --format=%b HEAD~1
+            echo
+            echo "Merge, then tag the release:"
+            echo
+            echo '```sh'
+            echo "git tag v$version"
+            echo "git push origin v$version"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base master --head "$branch" \
+            --title "$(git log -1 --format=%s HEAD~1), bump to $version" \
+            --body-file "$RUNNER_TEMP/body.md"

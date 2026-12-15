@@ -78,6 +78,24 @@ on pushes to `master`, on pull requests, and weekly, since advisories
 appear without any change here. The release job waits for it, so a tag with
 a flagged dependency publishes nothing.
 
+When the audit fails on `master`,
+[`.github/workflows/audit-fix.yml`](../.github/workflows/audit-fix.yml) runs
+[`scripts/audit-fix.sh`](../scripts/audit-fix.sh) and opens a pull request
+from an `audit-fix/v<version>` branch. The script runs `cargo update`, raises
+the requirement of each flagged direct dependency to its latest compatible
+version, and, if an advisory remains, moves those still flagged to their
+latest incompatible version. It commits only after `cargo deny`, the tests,
+and the build without `self-update` pass: one commit lists the advisories,
+and a second bumps the patch version, or the minor version after an
+incompatible upgrade, in `Cargo.toml`, `Cargo.lock`, this file, and
+[`prior-art.md`](prior-art.md). When no update clears the advisories, the
+workflow fails and the fix is manual. Pull requests opened with the
+workflow's token start no other workflow, which is why the script runs the
+checks itself. The workflow needs "Allow GitHub Actions to create and approve
+pull requests" turned on under Settings, Actions, General. After merging,
+push the tag as below. The script runs the same way from a clean local
+checkout with `cargo-deny`, `cargo-edit`, and `jq` installed.
+
 Pushing a `v` tag builds and publishes a release from that tag:
 
 ```sh
