@@ -2,11 +2,18 @@
 
 ## What the install scripts check
 
-Each release holds a `SHA256SUMS` file and `SHA256SUMS.sig`, an ECDSA P-256
-signature of it. The release's public key is written into both scripts and
-into the binary. The scripts check the signature first and refuse the
-release if it is missing or does not verify, then check the archive against
-its `SHA256SUMS` line. They resolve `latest` through GitHub's
+Each release holds a `SHA256SUMS` file and two signatures of it:
+`SHA256SUMS.sig` by an ECDSA P-256 key, and `SHA256SUMS.mldsa.sig` by an
+ML-DSA-65 (FIPS 204) key. A quantum computer could forge the first but is
+not known to forge the second. Both public keys are written into both
+scripts and into the binary. The scripts refuse the release if either
+signature file is missing or the P-256 signature does not verify. They
+check the ML-DSA signature too, and refuse the release if it does not
+verify, wherever the system can: `install.sh` with OpenSSL 3.5 or later,
+and `install.ps1` with .NET 10 on Windows 11 24H2 or later. Elsewhere, as
+with the LibreSSL that macOS ships, they print a note that only the P-256
+signature was checked. Then they check the archive against its
+`SHA256SUMS` line. They resolve `latest` through GitHub's
 `releases/latest` redirect and download every file from that tag. The new
 binary is staged in the install directory and moved into place only after
 its `--version` reports the tag's version, so an older signed release served
@@ -14,13 +21,15 @@ under a newer tag is refused and leaves the installed binary as it was.
 `install.ps1` verifies the signature with .NET and `install.sh` with
 `openssl`, which it requires; install `openssl` first on a minimal system
 that lacks it. Releases up
-to v0.2.0 carry no signature, so the scripts refuse to install them.
+to v0.2.0 carry no signature, and releases up to v0.4.0 no ML-DSA
+signature, so the scripts refuse to install them.
 
 Both scripts read `MJOLNIR_VERSION` to install a specific tag instead of
 the latest, and `MJOLNIR_INSTALL_DIR` to install somewhere else.
 `MJOLNIR_REPO` downloads from a fork instead, and `MJOLNIR_RELEASE_KEY` then
 replaces the release key with the fork's; the scripts ignore it for the
-default repository. From a checkout, run either script directly;
+default repository, and `MJOLNIR_RELEASE_KEY_ML_DSA` replaces the ML-DSA key
+the same way. From a checkout, run either script directly;
 `install.ps1` also takes `-Version`, `-InstallDir`, and `-Repo`.
 
 ## Updating
@@ -28,9 +37,10 @@ default repository. From a checkout, run either script directly;
 `mjolnir update` replaces the running binary with the latest release, and
 `mjolnir update --check` only reports whether one exists. It reads the
 latest tag from GitHub's `releases/latest` redirect and downloads
-`SHA256SUMS` and `SHA256SUMS.sig` from the public release URLs with the
-system's `curl`. It refuses the release unless `SHA256SUMS.sig` is a valid
-signature of `SHA256SUMS` by the release key built into the binary. Then it
+`SHA256SUMS`, `SHA256SUMS.sig`, and `SHA256SUMS.mldsa.sig` from the public
+release URLs with the system's `curl`. It refuses the release unless both
+are valid signatures of `SHA256SUMS` by the release keys built into the
+binary, whatever the platform. Then it
 downloads this platform's archive, refuses it if it does not match its
 `SHA256SUMS` line, unpacks it with the system's `tar`, and swaps the new
 binary in only after its `--version` reports the tag's version, so an
@@ -44,9 +54,10 @@ elevated terminal when mjolnir lives under Program Files.
 
 `MJOLNIR_RELEASES_URL` points it at a fork or mirror with the same layout.
 A mirror of the official releases needs nothing else. A fork that signs its
-own releases also sets `MJOLNIR_RELEASE_KEY` to its public key, in the
-format of `RELEASE_KEY` in [`src/update.rs`](../src/update.rs). The binary
-ignores `MJOLNIR_RELEASE_KEY` unless `MJOLNIR_RELEASES_URL` is set.
+own releases also sets `MJOLNIR_RELEASE_KEY` and `MJOLNIR_RELEASE_KEY_ML_DSA`
+to its public keys, in the format of `RELEASE_KEY` and `RELEASE_KEY_ML_DSA`
+in [`src/update.rs`](../src/update.rs). The binary ignores both unless
+`MJOLNIR_RELEASES_URL` is set.
 
 The updater is the `self-update` Cargo feature, on by default. Packagers who
 ship mjolnir through a package manager should build without it, which
@@ -104,8 +115,8 @@ git push origin v0.4.0
 ```
 
 The release holds `mjolnir-<target>.tar.gz` for Linux and macOS,
-`mjolnir-<target>.zip` for Windows, a `SHA256SUMS` file covering them, and
-`SHA256SUMS.sig`, which is the layout the install scripts and
+`mjolnir-<target>.zip` for Windows, a `SHA256SUMS` file covering them,
+`SHA256SUMS.sig`, and `SHA256SUMS.mldsa.sig`, which is the layout the install scripts and
 `mjolnir update` expect.
 
 The release job signs `SHA256SUMS` with the ECDSA P-256 private key in the
@@ -124,3 +135,25 @@ three places, and
 replace the secret. Binaries released before the rotation trust only the old
 key, so `mjolnir update` refuses later releases until reinstalled with the
 scripts.
+
+The job then signs `SHA256SUMS` with the ML-DSA-65 key in the repository
+secret `RELEASE_SIGNING_KEY_ML_DSA`, which holds base64 of the key's 32-byte
+FIPS 204 seed. It runs
+[`examples/sign_release.rs`](../examples/sign_release.rs), which refuses a
+secret whose public key is not `RELEASE_KEY_ML_DSA` in `src/update.rs`, and
+checks the signature before writing `SHA256SUMS.mldsa.sig`. Without the
+secret the job fails and nothing is published. The same unit test fails if
+the ML-DSA key in the two scripts differs from `RELEASE_KEY_ML_DSA`. To make
+a new key, run
+
+```sh
+cargo run --example sign_release -- keygen ml-dsa-65.seed
+```
+
+which writes the seed to a new file only its owner can read and prints the
+public key. Put that in `src/update.rs`, `scripts/install.sh`, and
+`scripts/install.ps1`, and set the secret with
+`gh secret set RELEASE_SIGNING_KEY_ML_DSA < ml-dsa-65.seed`. OpenSSL 3.5 or
+later checks a signature by hand:
+`openssl pkeyutl -verify -pubin -inkey key.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.mldsa.sig`,
+where `key.pem` wraps the public key in `BEGIN PUBLIC KEY` lines.

@@ -505,19 +505,20 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             use mjolnir::update::{self, Outcome};
             // A mirror of the official releases sets only the URL; a fork
             // that signs its own releases sets both.
-            let (releases, key) = match std::env::var("MJOLNIR_RELEASES_URL") {
+            let official = update::ReleaseKeys::official();
+            let (releases, keys) = match std::env::var("MJOLNIR_RELEASES_URL") {
                 Ok(releases) => (
                     releases,
-                    std::env::var("MJOLNIR_RELEASE_KEY")
-                        .unwrap_or_else(|_| update::RELEASE_KEY.to_string()),
+                    update::ReleaseKeys {
+                        p256: std::env::var("MJOLNIR_RELEASE_KEY").unwrap_or(official.p256),
+                        ml_dsa: std::env::var("MJOLNIR_RELEASE_KEY_ML_DSA")
+                            .unwrap_or(official.ml_dsa),
+                    },
                 ),
-                Err(_) => (
-                    update::RELEASES_URL.to_string(),
-                    update::RELEASE_KEY.to_string(),
-                ),
+                Err(_) => (update::RELEASES_URL.to_string(), official),
             };
             let current = env!("CARGO_PKG_VERSION");
-            match update::update(&releases, &key, check)? {
+            match update::update(&releases, &keys, check)? {
                 Outcome::UpToDate { latest } => {
                     println!("mjolnir {current} is up to date (latest release {latest})")
                 }

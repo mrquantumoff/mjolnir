@@ -10,6 +10,8 @@ use std::process::{Command, Output};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use mjolnir::update::ASSET;
+use ml_dsa::pkcs8::EncodePublicKey;
+use ml_dsa::{MlDsa65, SignatureEncoding};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use sha2::{Digest, Sha256};
@@ -36,22 +38,48 @@ fn public_key() -> String {
     B64.encode([&P256_SPKI_PREFIX[..], point.as_bytes()].concat())
 }
 
-/// A DER signature of `sums`, as `openssl dgst -sha256 -sign` writes it.
-fn sign(sums: &str) -> Vec<u8> {
+/// Signs the test releases in place of the real ML-DSA release key, which
+/// `MJOLNIR_RELEASE_KEY_ML_DSA` replaces.
+fn ml_dsa_key() -> ml_dsa::SigningKey<MlDsa65> {
+    ml_dsa::SigningKey::from_seed(&[0x43; 32].into())
+}
+
+fn ml_dsa_public_key() -> String {
+    use ml_dsa::Keypair;
+    let der = ml_dsa_key().verifying_key().to_public_key_der().unwrap();
+    B64.encode(der.as_bytes())
+}
+
+/// A release's `SHA256SUMS.sig` and `SHA256SUMS.mldsa.sig`; `None` is
+/// served as missing.
+#[derive(Clone)]
+struct Sigs {
+    p256: Option<Vec<u8>>,
+    ml_dsa: Option<Vec<u8>>,
+}
+
+/// Both signatures of `sums`: P-256 as DER, as `openssl dgst -sha256 -sign`
+/// writes it, and raw ML-DSA-65.
+fn sign(sums: &str) -> Sigs {
     let signature: Signature = signing_key().sign(sums.as_bytes());
-    signature.to_der().as_bytes().to_vec()
+    let ml_dsa: ml_dsa::Signature<MlDsa65> = ml_dsa_key().sign(sums.as_bytes());
+    Sigs {
+        p256: Some(signature.to_der().as_bytes().to_vec()),
+        ml_dsa: Some(ml_dsa.to_bytes().to_vec()),
+    }
 }
 
 /// Serves `tag` as the latest release with `archive` as this platform's
-/// asset, `sums` as its SHA256SUMS, and `sig`, if any, as SHA256SUMS.sig;
-/// returns the releases base URL.
-fn serve(tag: &str, archive: Vec<u8>, sums: String, sig: Option<Vec<u8>>) -> String {
+/// asset, `sums` as its SHA256SUMS, and `sigs`; returns the releases base
+/// URL.
+fn serve(tag: &str, archive: Vec<u8>, sums: String, sigs: Sigs) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/releases", listener.local_addr().unwrap());
     let latest = format!("{base}/tag/{tag}");
     let asset_path = format!("/releases/download/{tag}/{}", ASSET.unwrap_or_default());
     let sums_path = format!("/releases/download/{tag}/SHA256SUMS");
     let sig_path = format!("/releases/download/{tag}/SHA256SUMS.sig");
+    let ml_dsa_path = format!("/releases/download/{tag}/SHA256SUMS.mldsa.sig");
     let tag_path = format!("/releases/tag/{tag}");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -72,8 +100,11 @@ fn serve(tag: &str, archive: Vec<u8>, sums: String, sig: Option<Vec<u8>>) -> Str
                 p if p == tag_path => ("200 OK", String::new(), b""),
                 p if p == asset_path => ("200 OK", String::new(), &archive),
                 p if p == sums_path => ("200 OK", String::new(), sums.as_bytes()),
-                p if p == sig_path && sig.is_some() => {
-                    ("200 OK", String::new(), sig.as_deref().unwrap())
+                p if p == sig_path && sigs.p256.is_some() => {
+                    ("200 OK", String::new(), sigs.p256.as_deref().unwrap())
+                }
+                p if p == ml_dsa_path && sigs.ml_dsa.is_some() => {
+                    ("200 OK", String::new(), sigs.ml_dsa.as_deref().unwrap())
                 }
                 _ => ("404 Not Found", String::new(), b""),
             };
@@ -166,6 +197,7 @@ fn update(bin: &Path, base: &str, args: &[&str]) -> Output {
         .args(args)
         .env("MJOLNIR_RELEASES_URL", base)
         .env("MJOLNIR_RELEASE_KEY", public_key())
+        .env("MJOLNIR_RELEASE_KEY_ML_DSA", ml_dsa_public_key())
         .output()
         .unwrap()
 }
@@ -205,8 +237,8 @@ fn update_installs_a_newer_release() {
     }
     let f = fixture(Some("99.0.0"));
     let sums = sums_for(&f.archive);
-    let sig = sign(&sums);
-    let base = serve("v99.0.0", f.archive.clone(), sums, Some(sig));
+    let sigs = sign(&sums);
+    let base = serve("v99.0.0", f.archive.clone(), sums, sigs);
     let before = file_id(&f.installed);
 
     let out = update(&f.installed, &base, &["--check"]);
@@ -250,11 +282,11 @@ fn update_installs_a_newer_release() {
     }
 }
 
-/// Offers `f`'s install a release of `sums` and `sig`, and checks that the
+/// Offers `f`'s install a release of `sums` and `sigs`, and checks that the
 /// update fails with `error` and leaves the installed binary in place.
-fn assert_refused(f: &Fixture, sums: String, sig: Option<Vec<u8>>, error: &str) {
+fn assert_refused(f: &Fixture, sums: String, sigs: Sigs, error: &str) {
     let before = file_id(&f.installed);
-    let base = serve("v99.0.0", f.archive.clone(), sums, sig);
+    let base = serve("v99.0.0", f.archive.clone(), sums, sigs);
     let out = update(&f.installed, &base, &[]);
     assert!(!out.status.success());
     assert!(text(&out).contains(error), "{}", text(&out));
@@ -268,8 +300,8 @@ fn update_refuses_an_archive_that_fails_its_checksum() {
         return;
     }
     let sums = sums_for(b"something else");
-    let sig = sign(&sums);
-    assert_refused(&fixture(None), sums, Some(sig), "checksum mismatch");
+    let sigs = sign(&sums);
+    assert_refused(&fixture(None), sums, sigs, "checksum mismatch");
 }
 
 #[test]
@@ -278,10 +310,24 @@ fn update_refuses_sums_that_fail_their_signature() {
         return;
     }
     let f = fixture(None);
-    let signed = sign(&sums_for(b"something else"));
+    let sums = sums_for(&f.archive);
+    let (good, other) = (sign(&sums), sign(&sums_for(b"something else")));
     let error = "SHA256SUMS does not match its signature";
-    assert_refused(&f, sums_for(&f.archive), Some(signed), error);
-    assert_refused(&f, sums_for(&f.archive), Some(b"not DER".to_vec()), error);
+    for p256 in [other.p256.clone(), Some(b"not DER".to_vec())] {
+        let sigs = Sigs {
+            p256,
+            ..good.clone()
+        };
+        assert_refused(&f, sums.clone(), sigs, error);
+    }
+    let error = "SHA256SUMS does not match its ML-DSA signature";
+    for ml_dsa in [other.ml_dsa, Some(b"short".to_vec())] {
+        let sigs = Sigs {
+            ml_dsa,
+            ..good.clone()
+        };
+        assert_refused(&f, sums.clone(), sigs, error);
+    }
 }
 
 #[test]
@@ -290,7 +336,18 @@ fn update_refuses_a_release_without_a_signature() {
         return;
     }
     let f = fixture(None);
-    assert_refused(&f, sums_for(&f.archive), None, "SHA256SUMS.sig");
+    let sums = sums_for(&f.archive);
+    let good = sign(&sums);
+    let sigs = Sigs {
+        p256: None,
+        ..good.clone()
+    };
+    assert_refused(&f, sums.clone(), sigs, "SHA256SUMS.sig");
+    let sigs = Sigs {
+        ml_dsa: None,
+        ..good
+    };
+    assert_refused(&f, sums, sigs, "SHA256SUMS.mldsa.sig");
 }
 
 /// An older release's signed files, served under a newer tag.
@@ -301,12 +358,12 @@ fn update_refuses_a_binary_older_than_its_tag() {
     }
     let f = fixture(None);
     let sums = sums_for(&f.archive);
-    let sig = sign(&sums);
+    let sigs = sign(&sums);
     let error = format!(
         "the release's binary reports version {}, not 99.0.0",
         env!("CARGO_PKG_VERSION")
     );
-    assert_refused(&f, sums, Some(sig), &error);
+    assert_refused(&f, sums, sigs, &error);
 }
 
 #[test]
@@ -316,7 +373,11 @@ fn update_leaves_the_current_version_alone() {
     std::fs::copy(env!("CARGO_BIN_EXE_mjolnir"), &installed).unwrap();
     let before = std::fs::read(&installed).unwrap();
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let base = serve(&tag, Vec::new(), String::new(), None);
+    let none = Sigs {
+        p256: None,
+        ml_dsa: None,
+    };
+    let base = serve(&tag, Vec::new(), String::new(), none);
     let out = update(&installed, &base, &[]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("is up to date"), "{}", text(&out));
