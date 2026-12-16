@@ -110,8 +110,8 @@ checkout with `cargo-deny`, `cargo-edit`, and `jq` installed.
 Pushing a `v` tag builds and publishes a release from that tag:
 
 ```sh
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 The release holds `mjolnir-<target>.tar.gz` for Linux and macOS,
