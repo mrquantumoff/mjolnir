@@ -104,12 +104,15 @@ verify_signature "$tmp/SHA256SUMS" ||
   die "SHA256SUMS does not match its signature SHA256SUMS.sig"
 # OpenSSL 3.5 and later verify ML-DSA. LibreSSL, which macOS ships, and
 # older OpenSSL do not, and then only the P-256 signature is checked.
-if openssl list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-65'; then
-  verify_ml_dsa_signature "$tmp/SHA256SUMS" ||
-    die "SHA256SUMS does not match its ML-DSA signature SHA256SUMS.mldsa.sig"
-else
-  echo "note: this openssl cannot check ML-DSA; checked the P-256 signature only" >&2
-fi
+# Read whole rather than piped to grep -q, which under pipefail could make a
+# capable openssl look incapable.
+algorithms="$(openssl list -signature-algorithms 2>/dev/null || true)"
+case "$algorithms" in
+  *ML-DSA-65*)
+    verify_ml_dsa_signature "$tmp/SHA256SUMS" ||
+      die "SHA256SUMS does not match its ML-DSA signature SHA256SUMS.mldsa.sig" ;;
+  *) echo "note: this openssl cannot check ML-DSA; checked the P-256 signature only" >&2 ;;
+esac
 
 (cd "$tmp" && grep -F "  $asset" SHA256SUMS | "${sha256[@]}" -c --status -) ||
   die "checksum mismatch for $asset"

@@ -556,8 +556,25 @@ mod tests {
         assert!(err.to_string().contains("ML-KEM"), "{err}");
     }
 
-    /// The schedule must stay `HKDF(salt = handshake hash, ikm = master)`
-    /// expanded per label, or peers on different builds disagree.
+    /// The input key material must stay `master | kem_ss`, in that order.
+    #[test]
+    fn hybrid_ikm_puts_master_first_and_wipes_the_kem_secret() {
+        let mut kem_secret = [7u8; 32];
+        let ikm = hybrid_ikm(&[2u8; 32], &mut kem_secret);
+        assert_eq!(ikm[..32], [2u8; 32]);
+        assert_eq!(ikm[32..], [7u8; 32]);
+        assert_eq!(kem_secret, [0u8; 32]);
+        let other = hybrid_ikm(&[2u8; 32], &mut [8u8; 32]);
+        let hh = [1u8; 32];
+        let (a, b) = (
+            SessionKeys::derive(&hh, &*ikm),
+            SessionKeys::derive(&hh, &*other),
+        );
+        assert_ne!(a.ctrl_s2r, b.ctrl_s2r);
+    }
+
+    /// The schedule must stay `HKDF(salt = handshake hash, ikm)` expanded
+    /// per label, or peers on different builds disagree.
     #[test]
     fn derive_matches_one_shot_hkdf() {
         let (hh, master) = ([1u8; 32], [2u8; 32]);

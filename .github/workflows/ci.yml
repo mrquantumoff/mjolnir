@@ -181,6 +181,11 @@ jobs:
           openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" \
             -signature SHA256SUMS.sig SHA256SUMS
 
+      # Built without the secret in the environment, so no build script
+      # sees it.
+      - name: Build the ML-DSA signer
+        run: cargo build --locked --release --example sign_release
+
       # The signer refuses a secret whose public key is not
       # RELEASE_KEY_ML_DSA, which a unit test ties to the install scripts,
       # and checks the signature before writing it.
@@ -193,8 +198,7 @@ jobs:
             echo "::error::the RELEASE_SIGNING_KEY_ML_DSA secret is not set"
             exit 1
           fi
-          cargo run --locked --release --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
-            --example sign_release -- sign SHA256SUMS
+          "$GITHUB_WORKSPACE/target/release/examples/sign_release" sign SHA256SUMS
 
       - name: Publish
         env:
