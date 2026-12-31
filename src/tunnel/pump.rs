@@ -79,13 +79,29 @@ impl StreamCrypto {
     }
 }
 
-/// The out-of-order bytes every stream of a process shares.
+/// The out-of-order bytes every stream of a process shares, and how many
+/// of them one stream may hold.
 #[derive(Clone)]
-pub(crate) struct Budget(Arc<Semaphore>);
+pub(crate) struct Budget {
+    shared: Arc<Semaphore>,
+    per_stream: Option<usize>,
+}
 
 impl Budget {
     pub(crate) fn new(bytes: usize) -> Self {
-        Budget(Arc::new(Semaphore::new(bytes / BUDGET_UNIT)))
+        Budget {
+            shared: Arc::new(Semaphore::new(bytes / BUDGET_UNIT)),
+            per_stream: None,
+        }
+    }
+
+    /// The same budget, for a stream that holds at most `bytes` of it
+    /// instead of what suits its number of connections.
+    pub(crate) fn capped(self, bytes: usize) -> Self {
+        Budget {
+            per_stream: Some(bytes),
+            ..self
+        }
     }
 }
 
@@ -225,7 +241,8 @@ where
     assert!(k > 0 && k == crypto.send.len() && k == crypto.recv.len());
     let (tx, rx) = mpsc::channel::<Outgoing>(2 * k);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
-    let reorder = Arc::new(Reorder::new(k, reorder_limit(k), budget));
+    let limit = budget.per_stream.unwrap_or_else(|| reorder_limit(k));
+    let reorder = Arc::new(Reorder::new(k, limit, budget));
     // Set once the peer's data has all been written locally; the writers
     // shut their connections down only then, so the peer's clean end means
     // its data arrived.
@@ -537,7 +554,7 @@ impl Reorder {
             };
             if fits {
                 tokio::select! {
-                    permit = self.budget.0.clone().acquire_many_owned(units) => {
+                    permit = self.budget.shared.clone().acquire_many_owned(units) => {
                         let permit = permit.expect("the budget is never closed");
                         let mut s = self.state.lock().unwrap();
                         // Room may have gone while waiting; the next frame

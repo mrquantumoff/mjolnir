@@ -25,6 +25,7 @@ pub mod send;
 #[cfg(windows)]
 pub mod service;
 pub mod shutdown;
+pub mod terminal;
 pub mod tunnel;
 #[cfg(feature = "self-update")]
 pub mod update;

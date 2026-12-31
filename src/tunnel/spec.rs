@@ -2,7 +2,7 @@
 //! endpoints, and the permit patterns that limit what a key may open or
 //! listen on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -168,11 +168,15 @@ impl fmt::Display for Pattern {
 }
 
 /// What one client key may do: open connections to (`-L`), and listen on
-/// the server (`-R`). Empty lists allow nothing.
+/// the server (`-R`), and whether it may run programs there. Empty lists
+/// allow nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permits {
     pub open: Vec<Pattern>,
     pub listen: Vec<Pattern>,
+    /// Shells and commands, as the user the server runs as. That user can
+    /// connect and listen anywhere the server can, whatever the lists say.
+    pub shell: bool,
 }
 
 impl Permits {
@@ -186,13 +190,15 @@ impl Permits {
 }
 
 /// The server's authorized keys and what each may do. A key whose
-/// authorized-keys line carries `permitopen` or `permitlisten` options gets
-/// exactly those; every other key gets the server-wide defaults. The
-/// `transfer` option is `mjolnir recv`'s business and changes nothing here.
+/// authorized-keys line carries `permitopen`, `permitlisten`, or `shell`
+/// options gets exactly those; every other key gets the server-wide
+/// defaults. The `transfer` option is `mjolnir recv`'s business, except
+/// that a line made for file transfers does not get shells by default.
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
     keys: Vec<PublicKey>,
     own: HashMap<PublicKey, Permits>,
+    no_default_shell: HashSet<PublicKey>,
     default: Permits,
 }
 
@@ -201,16 +207,24 @@ impl Policy {
         let mut policy = Policy {
             keys: Vec::new(),
             own: HashMap::new(),
+            no_default_shell: HashSet::new(),
             default,
         };
         for entry in entries {
             if !policy.keys.contains(&entry.key) {
                 policy.keys.push(entry.key);
             }
+            if entry.options.contains(&KeyOption::Transfer) {
+                policy.no_default_shell.insert(entry.key);
+            }
             for option in &entry.options {
                 let (name, value) = match option {
                     KeyOption::PermitOpen(v) => ("permitopen", v),
                     KeyOption::PermitListen(v) => ("permitlisten", v),
+                    KeyOption::Shell => {
+                        policy.own.entry(entry.key).or_default().shell = true;
+                        continue;
+                    }
                     KeyOption::Transfer => continue,
                 };
                 let pattern = value
@@ -230,8 +244,11 @@ impl Policy {
         &self.keys
     }
 
-    pub fn for_key(&self, key: &PublicKey) -> &Permits {
-        self.own.get(key).unwrap_or(&self.default)
+    pub fn for_key(&self, key: &PublicKey) -> Permits {
+        self.own.get(key).cloned().unwrap_or_else(|| Permits {
+            shell: self.default.shell && !self.no_default_shell.contains(key),
+            ..self.default.clone()
+        })
     }
 }
 
@@ -319,7 +336,7 @@ mod tests {
         ];
         let default = Permits {
             open: vec!["db:5432".parse().unwrap()],
-            listen: vec![],
+            ..Permits::default()
         };
         let policy = Policy::new(&entries, default).unwrap();
         assert_eq!(policy.keys(), &[a, b]);
@@ -327,5 +344,28 @@ mod tests {
         assert!(policy.for_key(&a).may_listen(&hp("127.0.0.1", 9000)));
         assert!(policy.for_key(&b).may_open(&hp("db", 5432)));
         assert!(!policy.for_key(&b).may_listen(&hp("127.0.0.1", 9000)));
+    }
+
+    #[test]
+    fn a_shell_needs_the_option_or_a_line_without_options() {
+        let shells = |options: Vec<KeyOption>, default: bool| {
+            let key = PrivateKey::generate().public_key();
+            let default = Permits {
+                shell: default,
+                ..Permits::default()
+            };
+            Policy::new(&[AuthorizedKey { key, options }], default)
+                .unwrap()
+                .for_key(&key)
+                .shell
+        };
+        assert!(!shells(vec![], false));
+        assert!(shells(vec![], true));
+        for default in [false, true] {
+            assert!(shells(vec![KeyOption::Shell], default));
+            assert!(shells(vec![KeyOption::Transfer, KeyOption::Shell], default));
+            assert!(!shells(vec![KeyOption::Transfer], default));
+            assert!(!shells(vec![KeyOption::PermitOpen("*".into())], default));
+        }
     }
 }

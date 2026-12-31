@@ -7,19 +7,21 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::conn::Conn;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_tcp};
+use super::shell::{Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, WindowSize};
 use super::spec::{ForwardSpec, HostPort};
 use super::{
     CONNECT_TIMEOUT, GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_any,
@@ -202,7 +204,16 @@ struct Shared {
     next_stream: Mutex<u32>,
     /// Bounded: a stream waits for room rather than piling requests up.
     ctrl: mpsc::Sender<TunnelMsg>,
+    /// Shells whose programs have not exited yet.
+    shells: std::sync::Mutex<HashMap<u32, oneshot::Sender<ShellOutcome>>>,
 }
+
+/// A shell's exit status, or why the server closed its stream.
+type ShellOutcome = Result<i32, String>;
+
+/// How long the server's reason for refusing a shell may take to arrive
+/// after its connections were closed.
+const REASON_WAIT: Duration = Duration::from_secs(2);
 
 impl TunnelClient {
     /// Connects, authenticates, asks the server for every `-R` listener,
@@ -316,6 +327,123 @@ impl TunnelClient {
                 .with_context(|| format!("stream {id} to {target}"))
         };
         self.run_with(stream).await
+    }
+
+    /// Runs `request` on the server and carries `input`, `output`, and,
+    /// without a terminal, `errors`. Returns its exit status, once all it
+    /// wrote has been written here. `size` gives the terminal's size as it
+    /// changes. `started` is called when the program runs, before any input
+    /// is read. Dropping the future hangs up on the program.
+    pub async fn shell(
+        self,
+        request: ShellRequest,
+        input: impl AsyncRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+        errors: impl AsyncWrite + Unpin + Send + 'static,
+        mut size: watch::Receiver<WindowSize>,
+        started: impl FnOnce() -> Result<()>,
+    ) -> Result<i32> {
+        ensure!(
+            request
+                .command
+                .as_ref()
+                .is_none_or(|c| c.len() <= MAX_COMMAND_LEN),
+            "the command is over {MAX_COMMAND_LEN} bytes"
+        );
+        let shared = self.session.shared.clone();
+        // Whether the server has said anything about this shell.
+        let answered = AtomicBool::new(false);
+        let work = async {
+            let (tty, conns) = (request.tty, shared.conns);
+            let (stream, mut outcome) = shared.request_shell(request).await?;
+            let opened = async {
+                match tty {
+                    Some(_) => Ok((shared.open_conns(stream, conns).await?, Vec::new())),
+                    None => tokio::try_join!(
+                        shared.open_conns(stream, conns),
+                        shared.open_conns(stream + 1, 1)
+                    ),
+                }
+            };
+            let (main_conns, error_conns) = match opened.await {
+                Ok(conns) => conns,
+                // The reason comes on the control connection.
+                Err(e) => match timeout(REASON_WAIT, &mut outcome).await {
+                    Ok(Ok(Err(why))) => {
+                        answered.store(true, Relaxed);
+                        bail!("the server said: {}", escape(&why))
+                    }
+                    _ => return Err(e),
+                },
+            };
+            answered.store(true, Relaxed);
+            started()?;
+
+            let exited = watch::Sender::new(false);
+            let input = InputUntilExit {
+                input,
+                exited: Exited::new(exited.subscribe()),
+            };
+            let budget = match tty {
+                Some(_) if conns == 1 => shared.budget.clone().capped(TTY_BUFFER),
+                _ => shared.budget.clone(),
+            };
+            let main = pump(
+                input,
+                output,
+                main_conns,
+                shared.crypto(stream, conns),
+                budget,
+            );
+            let errors = async {
+                if tty.is_some() {
+                    return Ok(());
+                }
+                let (none, budget) = (tokio::io::empty(), shared.budget.clone());
+                let crypto = shared.crypto(stream + 1, 1);
+                pump(none, errors, error_conns, crypto, budget)
+                    .await
+                    .map(drop)
+            };
+            let status = async {
+                let status = outcome
+                    .await
+                    .map_err(|_| anyhow!("the session has ended"))?
+                    .map_err(|why| anyhow!("the server said: {}", escape(&why)))?;
+                exited.send_replace(true);
+                Ok(status)
+            };
+            let resizes = async {
+                let mut sent = tty;
+                while sent.is_some() {
+                    let now = *size.borrow_and_update();
+                    if sent != Some(now) {
+                        let resize = TunnelMsg::Resize { stream, size: now };
+                        if shared.ctrl.send(resize).await.is_err() {
+                            break;
+                        }
+                        sent = Some(now);
+                    }
+                    if size.changed().await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending().await
+            };
+            tokio::select! {
+                done = async { tokio::try_join!(main, errors, status) } => {
+                    done.map(|(_, (), status)| status)
+                }
+                never = resizes => never,
+            }
+        };
+        self.run_with(work).await.map_err(|e| {
+            if answered.load(Relaxed) {
+                e
+            } else {
+                e.context("the server did not start a shell (mjolnir 0.5 and older cannot)")
+            }
+        })
     }
 
     /// Runs the session alongside `work`, returning when either ends.
@@ -515,6 +643,7 @@ impl Session {
                 budget: Budget::new(BUFFER_BUDGET),
                 next_stream: Mutex::new(0),
                 ctrl,
+                shells: Default::default(),
             }),
             rx,
             writer,
@@ -579,7 +708,17 @@ impl Session {
                             }
                             tasks.spawn(serve_incoming(shared.clone(), stream, from, target));
                         }
+                        TunnelMsg::Exited { stream, status } => {
+                            let Some(shell) = shared.take_shell(stream) else {
+                                break Err(anyhow!("protocol error: unknown shell {stream}"));
+                            };
+                            let _ = shell.send(Ok(status));
+                        }
                         TunnelMsg::Close { stream, message } => {
+                            if let Some(shell) = shared.take_shell(stream) {
+                                let _ = shell.send(Err(message));
+                                continue;
+                            }
                             eprintln!("mjolnir: stream {stream}: the server said: {}", escape(&message));
                         }
                         TunnelMsg::Error { message } => {
@@ -722,40 +861,75 @@ impl Shared {
     /// Opens a `-L` stream to `target`: queues its `Open`, then opens its
     /// connections and waits for the server to admit them.
     async fn open(self: &Arc<Self>, target: &HostPort) -> Result<(u32, StreamCrypto, Vec<Conn>)> {
-        let id = {
-            let mut next = self.next_stream.lock().await;
-            ensure!(*next < SERVER_STREAM - 1, "stream ids exhausted");
-            *next += 1;
-            self.ctrl
-                .send(TunnelMsg::Open {
-                    stream: *next,
-                    host: target.host.clone(),
-                    port: target.port,
-                    conns: self.conns,
-                })
-                .await
-                .map_err(|_| anyhow!("the session has ended"))?;
-            *next
-        };
-        let conns = self.open_conns(id).await?;
-        Ok((id, self.crypto(id), conns))
+        let id = self
+            .request(1, |stream| TunnelMsg::Open {
+                stream,
+                host: target.host.clone(),
+                port: target.port,
+                conns: self.conns,
+            })
+            .await?;
+        let conns = self.open_conns(id, self.conns).await?;
+        Ok((id, self.crypto(id, self.conns), conns))
     }
 
-    fn crypto(&self, stream: u32) -> StreamCrypto {
-        StreamCrypto::new(&self.keys, self.cipher, stream, self.conns, true)
+    /// Takes the next `streams` ids and queues the message that asks for
+    /// them, given the first.
+    async fn request(&self, streams: u32, ask: impl FnOnce(u32) -> TunnelMsg) -> Result<u32> {
+        let mut last = self.next_stream.lock().await;
+        ensure!(*last < SERVER_STREAM - streams, "stream ids exhausted");
+        let first = *last + 1;
+        self.ctrl
+            .send(ask(first))
+            .await
+            .map_err(|_| anyhow!("the session has ended"))?;
+        *last += streams;
+        Ok(first)
+    }
+
+    /// Asks for a shell. Its outcome is registered before the server can
+    /// answer.
+    async fn request_shell(
+        &self,
+        request: ShellRequest,
+    ) -> Result<(u32, oneshot::Receiver<ShellOutcome>)> {
+        let ShellRequest { command, env, tty } = request;
+        let streams = if tty.is_some() { 1 } else { 2 };
+        let (outcome, outcome_rx) = oneshot::channel();
+        let stream = self
+            .request(streams, |stream| {
+                self.shells.lock().unwrap().insert(stream, outcome);
+                TunnelMsg::Shell {
+                    stream,
+                    conns: self.conns,
+                    command,
+                    env,
+                    tty,
+                }
+            })
+            .await?;
+        Ok((stream, outcome_rx))
+    }
+
+    fn take_shell(&self, stream: u32) -> Option<oneshot::Sender<ShellOutcome>> {
+        self.shells.lock().unwrap().remove(&stream)
+    }
+
+    fn crypto(&self, stream: u32, conns: u32) -> StreamCrypto {
+        StreamCrypto::new(&self.keys, self.cipher, stream, conns, true)
     }
 
     /// Opens all of a stream's connections at once. Fails if any fails.
-    async fn open_conns(self: &Arc<Self>, stream: u32) -> Result<Vec<Conn>> {
+    async fn open_conns(self: &Arc<Self>, stream: u32, conns: u32) -> Result<Vec<Conn>> {
         let mut set = JoinSet::new();
-        for conn in 0..self.conns {
+        for conn in 0..conns {
             let shared = self.clone();
             set.spawn(async move {
                 let s = open_conn(&shared.dialer, &shared.keys, &shared.route, stream, conn).await;
                 (conn, s)
             });
         }
-        let mut conns: Vec<Option<Conn>> = (0..self.conns).map(|_| None).collect();
+        let mut conns: Vec<Option<Conn>> = (0..conns).map(|_| None).collect();
         while let Some(joined) = set.join_next().await {
             let (i, s) = joined.map_err(|e| anyhow!("connection task failed: {e}"))?;
             conns[i as usize] = Some(s?);
@@ -876,7 +1050,10 @@ async fn serve_local(
 /// Carries a stream the server accepted on a `-R` listener to `target`.
 async fn serve_incoming(shared: Arc<Shared>, stream: u32, from: String, target: HostPort) {
     let what = format!("{} -> {target}", escape(&from));
-    let (local, conns) = tokio::join!(connect_target(&target), shared.open_conns(stream));
+    let (local, conns) = tokio::join!(
+        connect_target(&target),
+        shared.open_conns(stream, shared.conns)
+    );
     // The target is reset, never left with a clean empty end, if the
     // stream's connections failed.
     let setup = local.and_then(|local| {
@@ -895,7 +1072,7 @@ async fn serve_incoming(shared: Arc<Shared>, stream: u32, from: String, target: 
                 local,
                 guard,
                 conns,
-                shared.crypto(stream),
+                shared.crypto(stream, shared.conns),
                 shared.budget.clone(),
             )
             .await;

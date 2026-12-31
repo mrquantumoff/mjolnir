@@ -33,7 +33,7 @@ sha2 = "0.10"
 # Just the Noise state machine. src/crypto/noise.rs supplies the primitives.
 snow = { version = "0.10.3", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "time", "sync", "macros", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "fs", "io-util", "io-std", "time", "sync", "macros", "process", "signal"] }
 unicode-normalization = "0.1.25"
 walkdir = "2.5.0"
 zeroize = "1.8"
@@ -59,7 +59,7 @@ tempfile = "3.27.0"
 libc = "0.2.189"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-service = "0.8.1"
 
 # Tests move tens of MiB through AES and ChaCha; unoptimized ciphers are slow.

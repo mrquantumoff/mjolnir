@@ -84,6 +84,7 @@ fn permits(open: &[&str], listen: &[&str]) -> Permits {
     Permits {
         open: open.iter().map(|p| p.parse().unwrap()).collect(),
         listen: listen.iter().map(|p| p.parse().unwrap()).collect(),
+        shell: false,
     }
 }
 

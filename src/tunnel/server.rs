@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +20,12 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::conn::Conn;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, HELLO_LEN, PROLOGUE, TunnelMsg};
+#[cfg(unix)]
+use super::pump::pump;
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, pump_tcp};
+use super::shell::ShellRequest;
+#[cfg(unix)]
+use super::shell::host::{self, Program, Pty};
 use super::spec::{HostPort, Permits, Policy};
 use super::{
     GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_target, connections, human,
@@ -459,7 +466,7 @@ async fn control(
         keys,
         cipher,
         peer,
-        permits: shared.policy.for_key(&peer).clone(),
+        permits: shared.policy.for_key(&peer),
         verbose: shared.verbose,
         budget: shared.budget.clone(),
         ctrl,
@@ -469,6 +476,8 @@ async fn control(
         streams: AtomicUsize::new(0),
         conns_in_use: AtomicUsize::new(0),
         waiting: AtomicUsize::new(0),
+        #[cfg(unix)]
+        terminals: Mutex::new(HashMap::new()),
         next_server_stream: AtomicU32::new(0),
     });
     // Registered before `Welcome` goes out, so a stream connection the
@@ -518,6 +527,10 @@ struct Session {
     conns_in_use: AtomicUsize,
     /// Stream connections waiting in `attach` for their `Open`.
     waiting: AtomicUsize,
+    /// Terminals of running shells by stream, for `Resize`. Weak, since a
+    /// terminal hangs up only once nothing here holds it.
+    #[cfg(unix)]
+    terminals: Mutex<HashMap<u32, Weak<Pty>>>,
     next_server_stream: AtomicU32,
 }
 
@@ -534,6 +547,9 @@ struct Slot {
     have: usize,
     ready: oneshot::Sender<Vec<TcpStream>>,
 }
+
+/// A stream that was let in, and its connections once they have all come.
+type Registered = (StreamGuard, oneshot::Receiver<Vec<TcpStream>>);
 
 /// Counts a stream and its connections as in use until dropped.
 struct StreamGuard {
@@ -650,38 +666,14 @@ impl Session {
                 conns,
             } => {
                 let target = host_port(host, port)?;
-                let allowed = self.may_start(conns).and_then(|()| {
-                    if self.permits.may_open(&target) {
-                        Ok(())
-                    } else {
-                        Err(format!("{target} is not permitted for this key"))
-                    }
-                });
-                // Raising the watermark and making the slot happen under one
-                // lock, or a connection could see the one without the other.
-                let registered = {
-                    let mut slots = self.slots.lock().unwrap();
-                    ensure!(
-                        stream & SERVER_STREAM == 0 && stream > slots.highest_client,
-                        "protocol error: stream {stream} is out of order"
-                    );
-                    slots.highest_client = stream;
-                    allowed.map(|()| self.register(&mut slots, stream, conns))
+                let permitted = if self.permits.may_open(&target) {
+                    Ok(())
+                } else {
+                    Err(format!("{target} is not permitted for this key"))
                 };
-                // Connections that arrived first learn either way: a slot
-                // to join, or a watermark past their stream.
-                self.registered.notify_waiters();
-                let (guard, ready) = match registered {
-                    Ok(registered) => registered,
-                    Err(why) => {
-                        eprintln!(
-                            "mjolnir: stream {stream} from {}: {}",
-                            self.peer,
-                            shown(&why)
-                        );
-                        self.close(stream, why).await?;
-                        return Ok(());
-                    }
+                let Some([(guard, ready)]) = self.admit_streams(stream, [conns], permitted).await?
+                else {
+                    return Ok(());
                 };
                 let session = self.clone();
                 tasks.spawn(async move {
@@ -689,6 +681,59 @@ impl Session {
                         .open_stream(guard, stream, target, conns, ready)
                         .await
                 });
+            }
+            TunnelMsg::Shell {
+                stream,
+                conns,
+                command,
+                env,
+                tty,
+            } => {
+                let permitted = if !self.permits.shell {
+                    Err("shells are not permitted for this key".into())
+                } else if cfg!(not(unix)) {
+                    Err("this server runs on Windows and cannot run shells".into())
+                } else {
+                    Ok(())
+                };
+                let request = ShellRequest { command, env, tty };
+                // Without a terminal, stderr is a stream of its own.
+                let (output, errors) = if tty.is_some() {
+                    let admitted = self.admit_streams(stream, [conns], permitted).await?;
+                    let Some([output]) = admitted else {
+                        return Ok(());
+                    };
+                    (output, None)
+                } else {
+                    let admitted = self.admit_streams(stream, [conns, 1], permitted).await?;
+                    let Some([output, errors]) = admitted else {
+                        return Ok(());
+                    };
+                    (output, Some(errors))
+                };
+                #[cfg(unix)]
+                {
+                    let session = self.clone();
+                    tasks.spawn(async move {
+                        session
+                            .run_shell(stream, request, conns, output, errors)
+                            .await
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (request, output, errors);
+                    unreachable!("never permitted here");
+                }
+            }
+            // A shell that has just ended is no error: the messages crossed.
+            TunnelMsg::Resize { stream, size } => {
+                #[cfg(unix)]
+                if let Some(pty) = self.terminal(stream) {
+                    let _ = pty.resize(size);
+                }
+                #[cfg(not(unix))]
+                let _ = (stream, size);
             }
             TunnelMsg::Listen {
                 id,
@@ -764,18 +809,19 @@ impl Session {
         }
     }
 
-    /// Whether a stream of `conns` connections fits the session's limits.
-    /// Checked, not reserved: `register` under the slots lock counts it.
-    fn may_start(&self, conns: u32) -> Result<(), String> {
-        if conns == 0 || conns > MAX_CONNS {
+    /// Whether streams of `conns` connections each fit the session's limits.
+    /// Checked, not reserved: `register` under the slots lock counts them.
+    fn may_start(&self, conns: &[u32]) -> Result<(), String> {
+        if let Some(bad) = conns.iter().find(|&&n| n == 0 || n > MAX_CONNS) {
             return Err(format!(
-                "asks for {conns} connections; the server allows 1 to {MAX_CONNS}"
+                "asks for {bad} connections; the server allows 1 to {MAX_CONNS}"
             ));
         }
-        if self.streams.load(Relaxed) >= MAX_STREAMS {
+        if self.streams.load(Relaxed) + conns.len() > MAX_STREAMS {
             return Err(format!("at most {MAX_STREAMS} streams per session"));
         }
-        if self.conns_in_use.load(Relaxed) + conns as usize > MAX_SESSION_CONNS {
+        let asked: u32 = conns.iter().sum();
+        if self.conns_in_use.load(Relaxed) + asked as usize > MAX_SESSION_CONNS {
             return Err(format!(
                 "at most {MAX_SESSION_CONNS} stream connections per session, over all its streams"
             ));
@@ -787,14 +833,55 @@ impl Session {
         self.send(TunnelMsg::Close { stream, message }).await
     }
 
+    /// Registers the client's streams `first`, `first + 1`, ... with the
+    /// given connections each, if they are `permitted` and fit the limits.
+    /// Otherwise logs why, tells the client, and gives `None`.
+    async fn admit_streams<const N: usize>(
+        self: &Arc<Self>,
+        first: u32,
+        conns: [u32; N],
+        permitted: Result<(), String>,
+    ) -> Result<Option<[Registered; N]>> {
+        let allowed = self.may_start(&conns).and(permitted);
+        // Raising the watermark and making the slots happen under one
+        // lock, or a connection could see the one without the other.
+        let registered = {
+            let mut slots = self.slots.lock().unwrap();
+            let last = first.saturating_add(N as u32 - 1);
+            ensure!(
+                last & SERVER_STREAM == 0 && first > slots.highest_client,
+                "protocol error: stream {first} is out of order"
+            );
+            slots.highest_client = last;
+            allowed.map(|()| {
+                let mut stream = first;
+                conns.map(|conns| {
+                    let registered = self.register(&mut slots, stream, conns);
+                    stream += 1;
+                    registered
+                })
+            })
+        };
+        // Connections that arrived first learn either way: a slot to join,
+        // or a watermark past their stream.
+        self.registered.notify_waiters();
+        match registered {
+            Ok(registered) => Ok(Some(registered)),
+            Err(why) => {
+                eprintln!(
+                    "mjolnir: stream {first} from {}: {}",
+                    self.peer,
+                    shown(&why)
+                );
+                self.close(first, why).await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Makes a slot for `stream`'s connections. The caller then wakes any
     /// connections that arrived before the slot, with `registered`.
-    fn register(
-        self: &Arc<Self>,
-        slots: &mut Slots,
-        stream: u32,
-        conns: u32,
-    ) -> (StreamGuard, oneshot::Receiver<Vec<TcpStream>>) {
+    fn register(self: &Arc<Self>, slots: &mut Slots, stream: u32, conns: u32) -> Registered {
         self.streams.fetch_add(1, Relaxed);
         self.conns_in_use.fetch_add(conns as usize, Relaxed);
         let (ready, rx) = oneshot::channel();
@@ -860,6 +947,29 @@ impl Session {
         }
     }
 
+    /// Waits for all of a stream's connections. `None`, once everyone has
+    /// been told, if they do not come.
+    async fn gather(
+        &self,
+        stream: u32,
+        ready: oneshot::Receiver<Vec<TcpStream>>,
+        conns: u32,
+        what: &str,
+    ) -> Option<Vec<TcpStream>> {
+        match timeout(GATHER_WAIT, ready).await {
+            Ok(Ok(sockets)) => Some(sockets),
+            // The client sent `Close`, or the session ended.
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.slots.lock().unwrap().map.remove(&stream);
+                let why = format!("its {} did not arrive", connections(conns));
+                eprintln!("mjolnir: stream {stream} ({what}): {why}");
+                let _ = self.close(stream, why).await;
+                None
+            }
+        }
+    }
+
     /// Waits for a stream's connections, admits them, and pumps. `guard`
     /// resets `local` on any way out but a clean end, so an application
     /// whose stream never started sees a failure, not an empty reply.
@@ -872,24 +982,16 @@ impl Session {
         conns: u32,
         what: &str,
     ) {
-        let mut sockets = match timeout(GATHER_WAIT, ready).await {
-            Ok(Ok(sockets)) => sockets,
-            // The client sent `Close`, or the session ended.
-            Ok(Err(_)) => return,
-            Err(_) => {
-                self.slots.lock().unwrap().map.remove(&stream);
-                let why = format!("its {} did not arrive", connections(conns));
-                eprintln!("mjolnir: stream {stream} ({what}): {why}");
-                let _ = self.close(stream, why).await;
-                return;
-            }
+        let Some(sockets) = self.gather(stream, ready, conns, what).await else {
+            return;
         };
-        for s in &mut sockets {
-            if let Err(e) = s.write_u8(ADMITTED).await {
+        let sockets = match admit_all(sockets).await {
+            Ok(sockets) => sockets,
+            Err(e) => {
                 eprintln!("mjolnir: stream {stream} ({what}): {e}");
                 return;
             }
-        }
+        };
         if self.verbose {
             eprintln!(
                 "mjolnir: stream {stream} ({what}) open, {}",
@@ -897,7 +999,6 @@ impl Session {
             );
         }
         let crypto = StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);
-        let sockets = sockets.into_iter().map(Conn::from).collect();
         match pump_tcp(local, guard, sockets, crypto, self.budget.clone()).await {
             Ok(t) if self.verbose => eprintln!(
                 "mjolnir: stream {stream} ({what}) closed, {} to the client, {} from it",
@@ -907,6 +1008,92 @@ impl Session {
             Ok(_) => {}
             Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
         }
+    }
+
+    /// A shell: once its connections are here, starts the program and
+    /// carries its streams until they end and it has exited. Any other way
+    /// out drops the program, which hangs up on it.
+    #[cfg(unix)]
+    async fn run_shell(
+        self: Arc<Self>,
+        stream: u32,
+        request: ShellRequest,
+        conns: u32,
+        (_guard, ready): Registered,
+        errors: Option<Registered>,
+    ) {
+        let what = format!("shell for {}", self.peer);
+        let Some(sockets) = self.gather(stream, ready, conns, &what).await else {
+            return;
+        };
+        // Its guard counts the stderr stream until the shell is over.
+        let mut _errors_guard = None;
+        let mut error_sockets = Vec::new();
+        if let Some((guard, ready)) = errors {
+            _errors_guard = Some(guard);
+            match self.gather(stream + 1, ready, 1, &what).await {
+                Some(sockets) => error_sockets = sockets,
+                None => return,
+            }
+        }
+        let tty = request.tty.is_some();
+        if tty {
+            sockets.iter().for_each(hold_back_unsent);
+        }
+        // The user database may be slow, and so may a fork.
+        let started = tokio::task::spawn_blocking(move || host::spawn(&request)).await;
+        let program = match started.map_err(anyhow::Error::from).flatten() {
+            Ok(program) => program,
+            Err(e) => {
+                let why = format!("{e:#}");
+                eprintln!("mjolnir: stream {stream} ({what}): {why}");
+                let _ = self.close(stream, why).await;
+                return;
+            }
+        };
+        let Program {
+            mut process,
+            input,
+            output,
+            errors,
+            pty,
+        } = program;
+        let _terminal = pty.map(|pty| Terminal::register(&self, stream, &pty));
+        eprintln!("mjolnir: stream {stream} ({what}) started");
+        let crypto =
+            |stream, conns| StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);
+        let main = async {
+            let sockets = admit_all(sockets).await?;
+            let budget = self.budget.clone();
+            pump(output, input, sockets, crypto(stream, conns), budget).await
+        };
+        let errors = async {
+            let Some(errors) = errors else {
+                return Ok(());
+            };
+            let sockets = admit_all(error_sockets).await?;
+            let (sink, crypto) = (tokio::io::sink(), crypto(stream + 1, 1));
+            let budget = self.budget.clone();
+            pump(errors, sink, sockets, crypto, budget).await.map(drop)
+        };
+        let status = async {
+            let status = process.wait().await?;
+            self.send(TunnelMsg::Exited { stream, status }).await?;
+            Ok(status)
+        };
+        match tokio::try_join!(main, errors, status) {
+            Ok((t, (), status)) => eprintln!(
+                "mjolnir: stream {stream} ({what}) exited with {status}, {} to the client, {} from it",
+                human(t.sent),
+                human(t.received)
+            ),
+            Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn terminal(&self, stream: u32) -> Option<Arc<Pty>> {
+        self.terminals.lock().unwrap().get(&stream)?.upgrade()
     }
 
     /// A `-L` stream: connect to the target while the connections arrive.
@@ -957,7 +1144,7 @@ impl Session {
                     };
                     // Armed first, so a refused connection is reset too.
                     let guard = ResetGuard::new(&socket);
-                    if let Err(why) = self.may_start(conns) {
+                    if let Err(why) = self.may_start(&[conns]) {
                         eprintln!("mjolnir: listener {id}: dropping {from}: {why}");
                         continue;
                     }
@@ -988,6 +1175,53 @@ impl Session {
         }
     }
 }
+
+/// Tells a stream's connections that the stream has started.
+async fn admit_all(mut sockets: Vec<TcpStream>) -> Result<Vec<Conn>> {
+    for s in &mut sockets {
+        s.write_u8(ADMITTED)
+            .await
+            .context("admitting a stream connection")?;
+    }
+    Ok(sockets.into_iter().map(Conn::from).collect())
+}
+
+/// A running shell's terminal in its session's list, until dropped.
+#[cfg(unix)]
+struct Terminal<'a> {
+    session: &'a Session,
+    stream: u32,
+}
+
+#[cfg(unix)]
+impl<'a> Terminal<'a> {
+    fn register(session: &'a Session, stream: u32, pty: &Arc<Pty>) -> Self {
+        let mut terminals = session.terminals.lock().unwrap();
+        terminals.insert(stream, Arc::downgrade(pty));
+        Terminal { session, stream }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Terminal<'_> {
+    fn drop(&mut self) {
+        self.session.terminals.lock().unwrap().remove(&self.stream);
+    }
+}
+
+/// Limits how much of a terminal's output the kernel takes before it can
+/// send it. By default it takes megabytes, and on a slow link all of them
+/// would still show after Ctrl-C. What is sent and unacknowledged is not
+/// limited, so throughput is not either.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn hold_back_unsent(socket: &TcpStream) {
+    const TTY_UNSENT: u32 = 128 << 10;
+    // Without it, only Ctrl-C is slower.
+    let _ = socket2::SockRef::from(socket).set_tcp_notsent_lowat(TTY_UNSENT);
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn hold_back_unsent(_: &TcpStream) {}
 
 /// Binds a `-R` listener on `bind`, trying each address it resolves to.
 /// The socket is exclusive on Windows: without `SO_EXCLUSIVEADDRUSE`,

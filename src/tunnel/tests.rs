@@ -58,6 +58,7 @@ async fn start_server_with_keys(
         Permits {
             open: open.iter().map(|p| p.parse().unwrap()).collect(),
             listen: listen.iter().map(|p| p.parse().unwrap()).collect(),
+            shell: false,
         },
     )
     .unwrap();

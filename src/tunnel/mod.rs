@@ -17,6 +17,7 @@ mod conn;
 mod proto;
 mod pump;
 mod server;
+mod shell;
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ mod tests;
 pub use client::{Backoff, ClientConfig, Jump, TunnelClient};
 pub use pump::Traffic;
 pub use server::{ServerConfig, TunnelServer};
+pub use shell::{MAX_COMMAND_LEN, ShellRequest, WindowSize, env_allowed};
 pub use spec::{DEFAULT_BIND, ForwardSpec, HostPort, Pattern, Permits, Policy};
 
 use std::net::SocketAddr;

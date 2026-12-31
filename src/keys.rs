@@ -230,13 +230,15 @@ pub enum KeyOption {
     /// `permitlisten="HOST:PORT"`: the tunnel server lets this key listen
     /// on matching addresses with `-R`.
     PermitListen(String),
+    /// `shell`: the tunnel server runs shells and commands for this key.
+    Shell,
     /// `transfer`: `mjolnir recv` accepts files from this key. A line with
     /// tunnel options and without this one is a tunnel-only key.
     Transfer,
 }
 
 /// Option names an authorized-keys line may carry.
-pub const KEY_OPTIONS: &[&str] = &["permitopen", "permitlisten", "transfer"];
+pub const KEY_OPTIONS: &[&str] = &["permitopen", "permitlisten", "shell", "transfer"];
 
 impl AuthorizedKey {
     /// Whether `mjolnir recv` may take files from this key: a line without
@@ -285,9 +287,12 @@ fn parse_entry(line: &str) -> Result<AuthorizedKey> {
         let option = match name.as_str() {
             "permitopen" => KeyOption::PermitOpen(needs_value(value)?),
             "permitlisten" => KeyOption::PermitListen(needs_value(value)?),
-            "transfer" => {
-                ensure!(value.take().is_none(), "option \"transfer\" takes no value");
-                KeyOption::Transfer
+            "shell" | "transfer" => {
+                ensure!(value.take().is_none(), "option {name:?} takes no value");
+                match name.as_str() {
+                    "shell" => KeyOption::Shell,
+                    _ => KeyOption::Transfer,
+                }
             }
             _ => bail!(
                 "unknown option {name:?} (known: {})",

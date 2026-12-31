@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use zeroize::Zeroizing;
 
+use super::shell::WindowSize;
 use crate::crypto::{Cipher, CipherState, SessionKeys, TAG_LEN};
 
 /// The Noise prologue of a tunnel session. It differs from a transfer's, so
@@ -64,6 +65,27 @@ pub enum TunnelMsg {
     /// Either side is ending the session because of this error.
     Error {
         message: String,
+    },
+    /// Client: run a program for stream `stream`, on a terminal of size
+    /// `tty` if there is one. Without one, its stderr travels as stream
+    /// `stream + 1`, over one connection.
+    Shell {
+        stream: u32,
+        conns: u32,
+        command: Option<String>,
+        env: Vec<(String, String)>,
+        tty: Option<WindowSize>,
+    },
+    /// Client: the terminal of shell `stream` has a new size.
+    Resize {
+        stream: u32,
+        size: WindowSize,
+    },
+    /// Server: the program of shell `stream` exited. Its output may still
+    /// be on the way.
+    Exited {
+        stream: u32,
+        status: i32,
     },
 }
 
