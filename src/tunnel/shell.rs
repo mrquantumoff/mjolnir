@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,10 @@ pub struct ShellRequest {
     pub env: Vec<(String, String)>,
     /// Run it on a terminal of this size.
     pub tty: Option<WindowSize>,
+    /// On a terminal, hide when the user types: while they do, a frame goes
+    /// each way every so often, a few milliseconds to a second, with or
+    /// without a key in it.
+    pub obscure: Option<Duration>,
 }
 
 /// Longest command, in bytes. It has to fit a control message.

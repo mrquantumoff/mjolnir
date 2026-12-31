@@ -174,6 +174,35 @@ const IGNORED_OPTIONS: &[&str] = &[
 struct Named {
     known_hosts: Option<PathBuf>,
     connect_timeout: Option<Duration>,
+    obscure: Option<Obscure>,
+}
+
+/// `ObscureKeystrokeTiming`: `yes`, `no`, or `interval:MILLISECONDS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Obscure(Option<Duration>);
+
+impl Default for Obscure {
+    /// ssh's interval too.
+    fn default() -> Self {
+        Obscure(Some(Duration::from_millis(20)))
+    }
+}
+
+impl FromStr for Obscure {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let s = s.to_ascii_lowercase();
+        Ok(match s.as_str() {
+            "yes" | "true" => Obscure::default(),
+            "no" | "false" => Obscure(None),
+            _ => {
+                let ms = s.strip_prefix("interval:").and_then(|ms| ms.parse().ok());
+                let ms = ms.filter(|ms| (1..=1000).contains(ms));
+                let ms = ms.context("not yes, no, or interval:MS with 1 to 1000 ms")?;
+                Obscure(Some(Duration::from_millis(ms)))
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +262,9 @@ impl ShellArgs {
                     let seconds = value.parse().with_context(bad)?;
                     named.connect_timeout = Some(Duration::from_secs(seconds));
                 }
+                "obscurekeystroketiming" if named.obscure.is_none() => {
+                    named.obscure = Some(value.parse().with_context(bad)?);
+                }
                 // `none` stays in the list, so that a later one is not first.
                 "proxyjump" if self.jumps.is_empty() => {
                     self.jumps = value.split(',').map(String::from).collect();
@@ -246,7 +278,11 @@ impl ShellArgs {
                         _ => bail!("-o {option}: not auto, no, yes, or force"),
                     });
                 }
-                "userknownhostsfile" | "connecttimeout" | "proxyjump" | "requesttty" => {}
+                "userknownhostsfile"
+                | "connecttimeout"
+                | "obscurekeystroketiming"
+                | "proxyjump"
+                | "requesttty" => {}
                 // Turning on something mjolnir lacks must not pass silently.
                 "forwardagent" | "forwardx11" if !off => {
                     bail!("-o {option}: mjolnir does not forward this")
@@ -430,7 +466,8 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         if args.no_command {
             return client.run().await.map(|()| 0);
         }
-        shell(client, &args, user).await
+        let obscure = named.obscure.unwrap_or_default();
+        shell(client, &args, user, obscure).await
     };
     tokio::select! {
         status = work => status,
@@ -439,7 +476,12 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
     }
 }
 
-async fn shell(client: TunnelClient, args: &ShellArgs, user: Option<String>) -> Result<i32> {
+async fn shell(
+    client: TunnelClient,
+    args: &ShellArgs,
+    user: Option<String>,
+    Obscure(obscure): Obscure,
+) -> Result<i32> {
     let command = match args.command.as_slice() {
         [] if args.subsystem => bail!("-s needs the name of a subsystem"),
         [] => None,
@@ -468,6 +510,7 @@ async fn shell(client: TunnelClient, args: &ShellArgs, user: Option<String>) -> 
         command,
         env: terminal::environment(tty),
         tty: tty.then(|| *size.borrow()),
+        obscure,
     };
     // Raw until this function's future ends, however it ends.
     let raw = OnceCell::new();
@@ -656,6 +699,20 @@ mod tests {
         assert_eq!(wish(&["-t", "-T", "h"]), TtyWish::No);
         assert_eq!(wish(&["-t", "-t", "h"]), TtyWish::Force);
         assert!(parse(&["-i", "a", "-i", "b", "h"]).load_key().is_err());
+    }
+
+    #[test]
+    fn keystroke_timing_is_obscured_as_asked() {
+        let ms = |s: &str| {
+            let obscure = s.parse::<Obscure>().ok()?.0;
+            Some(obscure.map_or(0, |every| every.as_millis()))
+        };
+        assert_eq!(ms("yes"), Some(20));
+        assert_eq!(ms("No"), Some(0));
+        assert_eq!(ms("interval:80"), Some(80));
+        for bad in ["", "80", "interval:0", "interval:1001", "interval:x"] {
+            assert_eq!(ms(bad), None, "{bad}");
+        }
     }
 
     #[test]

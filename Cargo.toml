@@ -51,6 +51,8 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
+# Paused time, for what goes by a clock.
+tokio = { version = "1.54", features = ["test-util"] }
 # Only the tests use snow's own resolver, to check wire compatibility.
 snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 tempfile = "3.27.0"

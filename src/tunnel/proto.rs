@@ -77,6 +77,9 @@ pub enum TunnelMsg {
         command: Option<String>,
         env: Vec<(String, String)>,
         tty: Option<WindowSize>,
+        /// Milliseconds between the frames that hide the user's typing, if
+        /// they are to.
+        obscure: Option<u16>,
     },
     /// Client: the terminal of shell `stream` has a new size.
     Resize {
@@ -312,6 +315,8 @@ pub fn check_hello(
 pub const FRAME_HEADER_LEN: usize = 16;
 /// Most plaintext bytes in one stream frame.
 pub const FRAME_MAX: usize = 64 << 10;
+/// Most plaintext bytes in a padded one.
+pub const PADDED_MAX: usize = 1 << 10;
 
 /// What a stream frame carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +324,9 @@ pub enum FrameKind {
     Data = 0,
     /// The sender's end of the stream; an empty body.
     Fin = 1,
+    /// `len u16 | data | zeros`: data whose length, down to none at all,
+    /// does not show. Only shells that ask for it use this.
+    Padded = 2,
 }
 
 /// Stream frame header: `seq u64 | kind u32 | ct_len u32`.
@@ -344,12 +352,15 @@ impl FrameHeader {
         let kind = match u32::from_be_bytes(h[8..12].try_into().unwrap()) {
             0 => FrameKind::Data,
             1 => FrameKind::Fin,
+            2 => FrameKind::Padded,
             k => return Err(anyhow!("unknown stream frame kind {k}")),
         };
         let ct_len = u32::from_be_bytes(h[12..].try_into().unwrap());
         let plain = (ct_len as usize).checked_sub(TAG_LEN);
         match (kind, plain) {
-            (FrameKind::Data, Some(1..=FRAME_MAX)) | (FrameKind::Fin, Some(0)) => {}
+            (FrameKind::Data, Some(1..=FRAME_MAX))
+            | (FrameKind::Fin, Some(0))
+            | (FrameKind::Padded, Some(2..=PADDED_MAX)) => {}
             _ => return Err(anyhow!("bad {kind:?} frame length {ct_len}")),
         }
         Ok(FrameHeader { seq, kind, ct_len })

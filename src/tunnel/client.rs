@@ -20,8 +20,11 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::conn::Conn;
+use super::cover::Cover;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
-use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_tcp};
+use super::pump::{
+    BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_covered, pump_tcp,
+};
 use super::shell::{
     Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, WindowSize, until_left,
 };
@@ -357,7 +360,7 @@ impl TunnelClient {
         // Whether the server has said anything about this shell.
         let answered = AtomicBool::new(false);
         let work = async {
-            let (tty, conns) = (request.tty, shared.conns);
+            let (tty, obscure, conns) = (request.tty, request.obscure, shared.conns);
             let (stream, mut outcome) = shared.request_shell(request).await?;
             let opened = async {
                 match tty {
@@ -396,12 +399,14 @@ impl TunnelClient {
                 Some(_) if conns == 1 => shared.budget.clone().capped(TTY_BUFFER),
                 _ => shared.budget.clone(),
             };
-            let main = pump(
+            let cover = obscure.filter(|_| tty.is_some()).map(Cover::Typed);
+            let main = pump_covered(
                 input,
                 output,
                 main_conns,
                 shared.crypto(stream, conns),
                 budget,
+                cover,
             );
             let errors = async {
                 if tty.is_some() {
@@ -922,6 +927,7 @@ impl Shared {
             command,
             env,
             tty,
+            obscure,
         } = request;
         let streams = if tty.is_some() { 1 } else { 2 };
         let (outcome, outcome_rx) = oneshot::channel();
@@ -935,6 +941,7 @@ impl Shared {
                     command,
                     env,
                     tty,
+                    obscure: obscure.map(|every| every.as_millis().clamp(1, 1000) as u16),
                 }
             })
             .await?;

@@ -14,6 +14,7 @@
 
 mod client;
 mod conn;
+mod cover;
 mod proto;
 mod pump;
 mod server;

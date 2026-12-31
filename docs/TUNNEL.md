@@ -145,7 +145,7 @@ options where they apply, with ssh's meaning:
 | `-e CHAR` | `~` | escape character, `^X` for a control character, or `none` |
 | `-c, --cipher NAME` | as for `tunnel` | also takes ssh's names, such as `aes256-gcm@openssh.com` |
 | `-s` | | the command is a subsystem; only `sftp`, where the server has OpenSSH's `sftp-server` |
-| `-o KEY=VALUE` | | `Port`, `User`, `IdentityFile`, `UserKnownHostsFile`, `ProxyJump`, `RequestTTY`, `EscapeChar`, `Ciphers`, `ConnectTimeout`, `ClearAllForwardings` |
+| `-o KEY=VALUE` | | `Port`, `User`, `IdentityFile`, `UserKnownHostsFile`, `ProxyJump`, `RequestTTY`, `EscapeChar`, `Ciphers`, `ConnectTimeout`, `ObscureKeystrokeTiming`, `ClearAllForwardings` |
 | `-v` | off | log every stream |
 | `--connections N` | `1` | connections per stream, 1 to 32; `-n` in `tunnel` |
 
@@ -198,6 +198,17 @@ start of a line disconnects, for when the server no longer answers, and
 `~~` there types one `~`. The program sees the terminal's size and every
 change to it. Its stderr shares the terminal. Without a terminal, stderr
 arrives as stderr.
+
+The pauses between keys can tell a listener on the network about what is
+typed. So while you type in a terminal, the client sends one frame every
+20 ms, with or without a key in it, until 1 to 3 seconds after the last
+key, and the server answers each with one of its own, with or without an
+echo. All frames of one direction have the same size, and a password prompt
+looks like any other typing. That there is typing, and for how long, still
+shows, and so does what goes out at once because it is large: a paste of
+more than 254 bytes or a redraw of more than 1022. A key waits up to 20 ms
+for its frame and an echo 5 ms more. `-o ObscureKeystrokeTiming=no` turns
+this off, and `interval:MS` sets the time between frames, as with ssh.
 
 Leave out `-t` for piped input. A terminal has no end of input, so there
 the end is only typed, as Ctrl-D, and a program that is still starting or
@@ -346,7 +357,7 @@ ChaCha20-Poly1305(k, nonce = 0u32 | counter u64, postcard(msg))`), at most
 | 6 | `Incoming { listener, stream, from }` | S to C | listener `listener` accepted `from`; it travels as stream `stream` |
 | 7 | `Close { stream, message }` | both | stream `stream` failed to start |
 | 8 | `Error { message }` | both | the sender is ending the session |
-| 9 | `Shell { stream, conns, user, command, env, tty }` | C to S | run a program as stream `stream` over `conns` connections, refused if `user` names another user than the server's; `tty` is its terminal's size (`cols, rows, xpixel, ypixel`, each u16), if it gets one |
+| 9 | `Shell { stream, conns, user, command, env, tty, obscure }` | C to S | run a program as stream `stream` over `conns` connections, refused if `user` names another user than the server's; `tty` is its terminal's size (`cols, rows, xpixel, ypixel`, each u16), if it gets one, and `obscure` (u16) the milliseconds between [padded frames](#typing) |
 | 10 | `Resize { stream, size }` | C to S | the terminal of shell `stream` has a new size |
 | 11 | `Exited { stream, status }` | S to C | the program of shell `stream` exited; its output may still be on the way |
 
@@ -393,11 +404,25 @@ comes. The client then ends its input, and the shell is over when every
 stream has ended. The server ends a terminal's output when nothing holds
 the terminal, or, once the program has exited, when it has been silent for
 100 ms or has sent 1 MiB more. It writes the end of the client's input to a
-terminal as Ctrl-D, twice in the middle of a line. A `Resize` for a shell that has ended is ignored.
+terminal as Ctrl-D, twice in the middle of a line. A `Resize` for a shell
+that has ended is ignored.
 
 A shell whose streams fail, or whose control connection closes, is hung up
 on: the server closes its terminal and sends SIGHUP and SIGCONT to the
 program's process group.
+
+### Typing
+
+A shell with a terminal and `obscure` set hides its user's typing. The
+first key goes out at once in a padded frame, and from then on the client
+sends one every `obscure` ms with what was typed since the last. It stops
+1 to 3 seconds after the last key, at random. The server answers each padded
+frame with exactly one, 5 ms after it came, with what the program wrote by
+then. It holds output for the next answer while such frames come, and until
+`3 * obscure + 50` ms after the last. The client's frames hold 64 bytes of
+plaintext and the server's 256, or the next power of two that fits. Input
+over 254 bytes and output over 1022 go out at once as data frames. A server
+that owes 64 answers skips further ones.
 
 ### Stream connections
 
@@ -429,7 +454,7 @@ connects to its target while its connections are admitted, and sends
 After admission, each connection carries frames both ways:
 
 ```
-header = seq u64 | kind u32 (0 = data, 1 = fin) | ct_len u32
+header = seq u64 | kind u32 (0 = data, 1 = fin, 2 = padded) | ct_len u32
 frame  = header | AEAD(k_stream(s, i, d), nonce = 0u32 | k u64,
                        aad = session_id | header, plaintext)
 ```
@@ -439,7 +464,9 @@ be replayed, dropped, or reordered within a connection without failing to
 open. `seq` numbers the frames of one direction of the stream across all
 its connections, and each connection carries increasing `seq`s, which the
 receiver enforces. A data frame holds 1 to 65536 plaintext bytes; a fin
-frame holds none and ends that direction, like a TCP half-close.
+frame holds none and ends that direction, like a TCP half-close. A padded
+frame holds `len u16 | data | zeros`, at most 1024 bytes, and stands for
+its data, which may be empty.
 
 The sender reads its local socket, numbers each read as a frame, and hands
 frames to whichever connection's writer is free, in order. The receiver

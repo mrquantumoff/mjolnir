@@ -21,10 +21,12 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::conn::Conn;
-use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, HELLO_LEN, PROLOGUE, TunnelMsg};
 #[cfg(unix)]
-use super::pump::pump;
+use super::cover::Cover;
+use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, HELLO_LEN, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, pump_tcp};
+#[cfg(unix)]
+use super::pump::{pump, pump_covered};
 use super::shell::ShellRequest;
 #[cfg(unix)]
 use super::shell::host::{self, Program, Pty};
@@ -695,6 +697,7 @@ impl Session {
                 command,
                 env,
                 tty,
+                obscure,
             } => {
                 let permitted = if !self.permits.shell {
                     Err("shells are not permitted for this key".into())
@@ -708,6 +711,7 @@ impl Session {
                     command,
                     env,
                     tty,
+                    obscure: obscure.map(|ms| Duration::from_millis(ms.into())),
                 };
                 // Without a terminal, stderr is a stream of its own.
                 let (output, errors) = if tty.is_some() {
@@ -1051,6 +1055,7 @@ impl Session {
                 None => return,
             }
         }
+        let cover = request.obscure.filter(|_| request.tty.is_some());
         // The user database may be slow, and so may a fork.
         let started = tokio::task::spawn_blocking(move || host::spawn(&request)).await;
         let program = match started.map_err(anyhow::Error::from).flatten() {
@@ -1080,7 +1085,8 @@ impl Session {
         let main = async {
             let sockets = admit_all(sockets).await?;
             let budget = self.budget.clone();
-            pump(output, input, sockets, crypto(stream, conns), budget).await
+            let (crypto, cover) = (crypto(stream, conns), cover.map(Cover::Echoed));
+            pump_covered(output, input, sockets, crypto, budget, cover).await
         };
         let errors = async {
             let Some(errors) = errors else {

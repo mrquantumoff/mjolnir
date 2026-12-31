@@ -31,6 +31,11 @@ its own user and never switches to another, asks for no password, and
 writes no login records, so run it as the user you want shells for rather
 than as root. See [Permissions](TUNNEL.md#permissions).
 
+A listener on the network sees how much goes each way and when, but not
+which packets carry a key or an echo while someone types in a `mjolnir
+shell` terminal ([TUNNEL.md](TUNNEL.md#typing)). Forwarded ports and
+commands without a terminal have no such cover.
+
 A rejected handshake leaves no files behind, and the receiver keeps
 listening, so a stranger who reaches the port cannot stop it. An authorized
 sender is trusted with the output directory: it chooses file names and

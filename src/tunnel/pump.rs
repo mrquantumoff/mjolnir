@@ -32,8 +32,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use super::conn::Conn;
+use super::cover::{Cover, MAX_OWED, read_echoed, read_typed, unpad};
 use super::proto::{
     Dir, FRAME_HEADER_LEN, FRAME_MAX, FrameHeader, FrameKind, frame_aad, stream_key,
 };
@@ -211,7 +213,7 @@ fn unacknowledged(handle: &socket2::Socket) -> u32 {
 }
 
 /// What finished.
-enum Done {
+pub(crate) enum Done {
     LocalRead(u64),
     ConnWrite,
     ConnRead,
@@ -220,10 +222,10 @@ enum Done {
 
 /// A frame read from the local side, `FRAME_HEADER_LEN` bytes of header
 /// space, the plaintext, and `TAG_LEN` bytes of tag space.
-struct Outgoing {
-    seq: u64,
-    kind: FrameKind,
-    buf: Vec<u8>,
+pub(crate) struct Outgoing {
+    pub(crate) seq: u64,
+    pub(crate) kind: FrameKind,
+    pub(crate) buf: Vec<u8>,
 }
 
 pub(crate) async fn pump<R, W>(
@@ -232,6 +234,22 @@ pub(crate) async fn pump<R, W>(
     conns: Vec<Conn>,
     crypto: StreamCrypto,
     budget: Budget,
+) -> Result<Traffic>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    pump_covered(local_r, local_w, conns, crypto, budget, None).await
+}
+
+/// Like [`pump`], for a terminal whose user's typing `cover` hides.
+pub(crate) async fn pump_covered<R, W>(
+    local_r: R,
+    local_w: W,
+    conns: Vec<Conn>,
+    crypto: StreamCrypto,
+    budget: Budget,
+    cover: Option<Cover>,
 ) -> Result<Traffic>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -249,7 +267,16 @@ where
     let (delivered, delivered_rx) = watch::channel(false);
     let sid = crypto.session_id;
     let mut tasks = JoinSet::new();
-    tasks.spawn(read_local(local_r, tx));
+    let mut asks = None;
+    match cover {
+        None => tasks.spawn(read_local(local_r, tx)),
+        Some(Cover::Typed(every)) => tasks.spawn(read_typed(local_r, tx, every)),
+        Some(Cover::Echoed(every)) => {
+            let (ask, asked) = mpsc::channel(MAX_OWED);
+            asks = Some(ask);
+            tasks.spawn(read_echoed(local_r, tx, asked, every))
+        }
+    };
     for (i, ((conn, send), recv)) in conns
         .into_iter()
         .zip(crypto.send)
@@ -258,8 +285,9 @@ where
     {
         let Conn { r, w } = conn;
         tasks.spawn(write_conn(w, rx.clone(), send, sid, delivered_rx.clone()));
-        tasks.spawn(read_conn(i, r, reorder.clone(), recv, sid));
+        tasks.spawn(read_conn(i, r, reorder.clone(), recv, sid, asks.clone()));
     }
+    drop(asks);
     tasks.spawn(write_local(local_w, reorder, delivered));
     let mut traffic = Traffic::default();
     let (mut outbound_left, mut inbound_left) = (1 + k, 1 + k);
@@ -356,6 +384,7 @@ async fn read_conn(
     reorder: Arc<Reorder>,
     key: FrameKey,
     sid: [u8; 16],
+    asks: Option<mpsc::Sender<Instant>>,
 ) -> Result<Done> {
     let mut r = BufReader::with_capacity(FRAME_HEADER_LEN + FRAME_MAX + TAG_LEN, r);
     for k in 0u64.. {
@@ -375,6 +404,12 @@ async fn read_conn(
         let frame = match h.kind {
             FrameKind::Data => Frame::Data(body),
             FrameKind::Fin => Frame::Fin,
+            FrameKind::Padded => {
+                if let Some(asks) = &asks {
+                    let _ = asks.try_send(Instant::now());
+                }
+                Frame::Data(unpad(body)?)
+            }
         };
         reorder.push(conn, h.seq, frame).await?;
     }

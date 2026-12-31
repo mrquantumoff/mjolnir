@@ -74,6 +74,7 @@ fn request(command: &str, tty: bool) -> ShellRequest {
         command: Some(command.into()),
         env: vec![("TERM".into(), "xterm-test".into())],
         tty: tty.then_some(SIZE),
+        obscure: Some(Duration::from_millis(20)),
     }
 }
 
