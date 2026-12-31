@@ -19,7 +19,8 @@ use mjolnir::{Cipher, PrivateKey, PublicKey, terminal};
 pub const FAILED: i32 = 255;
 
 /// A program that runs ssh and the script it runs in ssh's place may both
-/// give an option. As with ssh, the first value counts, so these are lists.
+/// give an option. As with ssh, the first value counts, so these are lists;
+/// of `-e` and `-c` it is the last, ahead of what `-o` says.
 #[derive(Args)]
 pub struct ShellArgs {
     /// Private key file [default: mjolnir.key in the config directory]
@@ -65,10 +66,10 @@ pub struct ShellArgs {
     stdio: Option<HostPort>,
     /// Character that, typed at the start of a line, makes `.` disconnect;
     /// `none` for no such character [default: ~]
-    #[arg(short = 'e', value_name = "CHAR", action = ArgAction::Append)]
+    #[arg(short = 'e', value_name = "CHAR", action = ArgAction::Set)]
     escape: Vec<EscapeChar>,
     /// `aes256gcm`, `chacha20poly1305`, or ssh's names for them.
-    #[arg(short = 'c', long, value_parser = parse_cipher, action = ArgAction::Append)]
+    #[arg(short = 'c', long, value_parser = parse_cipher, action = ArgAction::Set)]
     cipher: Vec<Cipher>,
     /// Connections to stripe each stream across.
     #[arg(long, default_value_t = 1)]
@@ -238,7 +239,7 @@ impl ShellArgs {
     /// Returns the options that have no letter.
     fn apply_options(&mut self) -> Result<Named> {
         let mut named = Named::default();
-        let mut tty = None;
+        let (mut tty, mut clear) = (None, None);
         for option in std::mem::take(&mut self.options) {
             // NAME=VALUE, NAME VALUE, or NAME = VALUE.
             let (name, value) = option
@@ -259,8 +260,7 @@ impl ShellArgs {
                     named.known_hosts = Some(expand_home(value)?);
                 }
                 "connecttimeout" if named.connect_timeout.is_none() && !off => {
-                    let seconds = value.parse().with_context(bad)?;
-                    named.connect_timeout = Some(Duration::from_secs(seconds));
+                    named.connect_timeout = Some(parse_time(value).with_context(bad)?);
                 }
                 "obscurekeystroketiming" if named.obscure.is_none() => {
                     named.obscure = Some(value.parse().with_context(bad)?);
@@ -287,16 +287,13 @@ impl ShellArgs {
                 "forwardagent" | "forwardx11" if !off => {
                     bail!("-o {option}: mjolnir does not forward this")
                 }
-                "clearallforwardings" if !off => {
-                    self.local.clear();
-                    self.remote.clear();
+                "clearallforwardings" => {
+                    if *clear.get_or_insert(!off) {
+                        self.local.clear();
+                        self.remote.clear();
+                    }
                 }
-                "clearallforwardings"
-                | "permitlocalcommand"
-                | "remotecommand"
-                | "tunnel"
-                | "proxycommand"
-                    if off => {}
+                "permitlocalcommand" | "remotecommand" | "tunnel" | "proxycommand" if off => {}
                 name if IGNORED_OPTIONS.contains(&name) => {}
                 _ => bail!("-o {option}: mjolnir shell does not have this option"),
             }
@@ -333,6 +330,33 @@ impl ShellArgs {
             _ => TtyWish::Force,
         }
     }
+}
+
+/// A time as ssh takes it: seconds, or numbers with units, as in `1m30s`.
+fn parse_time(s: &str) -> Result<Duration> {
+    let bad = || format!("{s:?} is not a time such as 90 or 1m30s");
+    let (mut total, mut rest) = (0u64, s);
+    ensure!(!s.is_empty(), bad());
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit());
+        let (number, unit) = rest.split_at(digits.unwrap_or(rest.len()));
+        let mut unit = unit.chars();
+        let seconds = match unit.next().map(|c| c.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 60 * 60,
+            Some('d') => 24 * 60 * 60,
+            Some('w') => 7 * 24 * 60 * 60,
+            Some(_) => bail!(bad()),
+        };
+        let number: u64 = number.parse().with_context(bad)?;
+        total = number
+            .checked_mul(seconds)
+            .and_then(|more| total.checked_add(more))
+            .with_context(bad)?;
+        rest = unit.as_str();
+    }
+    Ok(Duration::from_secs(total))
 }
 
 /// `~/` as a path, which nobody expands inside an `-o` value.
@@ -423,7 +447,10 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         Some(peer) => peer,
         None => pinned(known_hosts, &addr, "pass --peer")?,
     };
-    let jumps = args.jumps.iter().filter(|hop| *hop != "none");
+    let jumps = args
+        .jumps
+        .iter()
+        .filter(|hop| !hop.eq_ignore_ascii_case("none"));
     let cfg = tunnel::ClientConfig {
         addr: addr.to_string(),
         key,
@@ -445,10 +472,11 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
             .collect();
         let connecting = TunnelClient::connect(cfg);
         let client = match named.connect_timeout {
-            Some(limit) => tokio::time::timeout(limit, connecting)
+            // Zero is no limit.
+            Some(limit) if !limit.is_zero() => tokio::time::timeout(limit, connecting)
                 .await
                 .map_err(|_| anyhow!("no connection within {limit:?}"))??,
-            None => connecting.await?,
+            _ => connecting.await?,
         };
         // Nobody else can say which port the server picked.
         for (addr, _) in client.remote_addrs().iter().zip(picked).filter(|(_, p)| *p) {
@@ -699,6 +727,35 @@ mod tests {
         assert_eq!(wish(&["-t", "-T", "h"]), TtyWish::No);
         assert_eq!(wish(&["-t", "-t", "h"]), TtyWish::Force);
         assert!(parse(&["-i", "a", "-i", "b", "h"]).load_key().is_err());
+        let args = parse(&["-e", "a", "-oEscapeChar=c", "-e", "b", "h"]);
+        assert_eq!(args.escape[0], EscapeChar(Some(b'b')));
+        let args = parse(&["-c", "aes256gcm", "-c", "chacha20poly1305", "h"]);
+        assert_eq!(args.cipher, [Cipher::ChaCha20Poly1305]);
+        let clear = |first: &str, then: &str| {
+            let option = |value| format!("-oClearAllForwardings={value}");
+            parse(&["-L", "1:h:1", &option(first), &option(then), "h"])
+                .local
+                .is_empty()
+        };
+        assert!(clear("yes", "no") && !clear("no", "yes"));
+    }
+
+    #[test]
+    fn times_are_sshs() {
+        let seconds = |s| parse_time(s).ok().map(|time| time.as_secs());
+        for (s, want) in [
+            ("0", 0),
+            ("30", 30),
+            ("30s", 30),
+            ("1m30s", 90),
+            ("1H", 3600),
+            ("1w1", 604801),
+        ] {
+            assert_eq!(seconds(s), Some(want), "{s}");
+        }
+        for bad in ["", "m", "-1", "1y", "1.5", "99999999999999999w"] {
+            assert_eq!(seconds(bad), None, "{bad}");
+        }
     }
 
     #[test]

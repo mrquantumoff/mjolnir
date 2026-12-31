@@ -150,8 +150,8 @@ options where they apply, with ssh's meaning:
 | `--connections N` | `1` | connections per stream, 1 to 32; `-n` in `tunnel` |
 
 An option given twice counts as it does for ssh, the first value mostly.
-Only one private key is offered, so naming two is an error. A command must
-be UTF-8.
+`-l` and `-o User` win over `USER@`. Only one private key is offered, so
+naming two is an error. A command must be UTF-8.
 
 `-q`, `-C`, `-x`, `-a`, `-k`, and `-o` options that change nothing here,
 such as `BatchMode` and `ServerAliveInterval`, are taken and ignored.
