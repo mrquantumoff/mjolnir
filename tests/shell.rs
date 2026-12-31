@@ -243,6 +243,14 @@ async fn a_terminal_echoes_interrupts_and_ends_on_ctrl_d() {
     let (out, _, status) = run.finish().await;
     assert!(text(&out).ends_with("over\r\n"), "{:?}", text(&out));
     assert_eq!(status, 0);
+
+    // Also in the middle of a line.
+    let mut run = start(cfg(&server, &key, 1), request("cat; echo over", true)).await;
+    run.type_in("li").await;
+    run.input = None;
+    let (out, _, status) = run.finish().await;
+    assert!(text(&out).ends_with("over\r\n"), "{:?}", text(&out));
+    assert_eq!(status, 0);
 }
 
 /// Without a command the program is the user's login shell.
@@ -315,16 +323,33 @@ fn alive(pid: i32) -> bool {
 async fn losing_the_client_hangs_up_on_the_program() {
     let key = PrivateKey::generate();
     let server = shell_server(&key).await;
-    for tty in [false, true] {
+    // What the client did with its input before it left: nothing, end it, or
+    // send more than the program takes. More rounds than a key may hold
+    // sessions, so each must free its place.
+    let inputs = ["open", "ended", "unread"];
+    for (tty, input) in [false, true, false, true]
+        .into_iter()
+        .flat_map(|tty| inputs.map(|input| (tty, input)))
+    {
         let command = "echo pid $$ end; exec sleep 600";
         let mut run = start(cfg(&server, &key, 1), request(command, tty)).await;
         let got = run.read_until("end").await;
         let pid: i32 = got.split_whitespace().nth(1).unwrap().parse().unwrap();
+        match input {
+            "ended" => run.input = None,
+            "unread" => run.type_in(&"x\n".repeat(150_000)).await,
+            _ => {}
+        }
+        sleep(Duration::from_millis(100)).await;
+        // A terminal's Ctrl-D is not read by `sleep`, so it is there still.
         assert!(alive(pid));
         run.status.abort();
         let deadline = Instant::now() + LIMIT;
         while alive(pid) {
-            assert!(Instant::now() < deadline, "tty {tty}: {pid} still runs");
+            assert!(
+                Instant::now() < deadline,
+                "tty {tty}, input {input}: {pid} still runs"
+            );
             sleep(Duration::from_millis(20)).await;
         }
     }
@@ -440,7 +465,23 @@ async fn the_cli_pipes_a_command_and_exits_with_its_status() {
     );
     assert_eq!(out.status.code(), Some(42));
 
-    // mjolnir's own failures are 255.
+    // mjolnir's own failures are 255, usage errors included, and even when
+    // nobody can be told.
+    for bad in ["-z", "exec >&2; yes"] {
+        let mut child = cli
+            .command(&[bad])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        // One byte is enough; the rest finds nobody.
+        stderr.read_exact(&mut [0]).await.unwrap();
+        drop(stderr);
+        let status = timeout(LIMIT, child.wait()).await.unwrap().unwrap();
+        assert_eq!(status.code(), Some(255), "{bad}");
+    }
     let bad = tokio::process::Command::new(env!("CARGO_BIN_EXE_mjolnir"))
         .args(["shell", "127.0.0.1:1", "--key", "/nonexistent", "--peer"])
         .arg(cli.server.key.to_string())
@@ -551,6 +592,34 @@ async fn the_cli_takes_over_a_terminal_and_gives_it_back() {
         let status = timeout(LIMIT, child.wait()).await.unwrap().unwrap();
         assert_eq!(status.code(), Some(255));
         assert!(!screen.is_raw(), "the terminal was left raw");
+    }
+}
+
+/// A terminal that takes no more output must not keep `~.` or a signal from
+/// ending the client, whether or not the program has exited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_can_leave_a_stuck_terminal() {
+    let cli = Cli::new().await;
+    for command in [
+        "echo up; yes",
+        "echo up; head -c 200000 /dev/zero | tr '\\0' x",
+    ] {
+        for by_signal in [false, true] {
+            let mut screen = Screen::new();
+            let mut child = screen.attach(cli.command(&["-t", command]));
+            screen.read_until("up").await;
+            sleep(Duration::from_millis(700)).await;
+            assert!(screen.is_raw());
+            if by_signal {
+                unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+            } else {
+                screen.type_in("\r~.").await;
+            }
+            let status = timeout(LIMIT, child.wait()).await;
+            let status = status.unwrap_or_else(|_| panic!("{command}, signal {by_signal}: stuck"));
+            assert_eq!(status.unwrap().code(), Some(255));
+            assert!(!screen.is_raw(), "the terminal was left raw");
+        }
     }
 }
 

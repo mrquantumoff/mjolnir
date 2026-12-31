@@ -182,9 +182,9 @@ everything from there on belongs to it. Its words are joined with spaces
 and given to the user's shell with `-c`, as ssh does, so quote what that
 shell should not split. Without a command, the user's shell starts as a
 login shell, on a terminal if stdin is one. It runs in the home directory
-with the server's environment, plus `TERM`, `COLORTERM`, `LANG`,
-`LANGUAGE`, and `LC_*` from the client. The server takes no other
-variables.
+with the server's environment, less what describes the terminal or service
+the server itself runs in, plus `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`,
+and `LC_*` from the client. The server takes no other variables.
 
 `mjolnir shell` exits with the command's status, or 128 plus the signal
 number if a signal ended it. It exits with 255 when mjolnir itself fails.
@@ -194,6 +194,11 @@ start of a line disconnects, for when the server no longer answers, and
 `~~` there types one `~`. The program sees the terminal's size and every
 change to it. Its stderr shares the terminal. Without a terminal, stderr
 arrives as stderr.
+
+Leave out `-t` for piped input. A terminal has no end of input, so there
+the end is only typed, as Ctrl-D, and a program that is still starting or
+that reads single keys misses it. A script for a shell on a terminal must
+end with `exit`.
 
 A shell on a terminal ends when its program exits, even if something it
 left in the background still holds the terminal. A command without one
@@ -382,11 +387,11 @@ comes. The client then ends its input, and the shell is over when every
 stream has ended. The server ends a terminal's output when nothing holds
 the terminal, or, once the program has exited, when it has been silent for
 100 ms or has sent 1 MiB more. It writes the end of the client's input to a
-terminal as Ctrl-D. A `Resize` for a shell that has ended is ignored.
+terminal as Ctrl-D, twice in the middle of a line. A `Resize` for a shell that has ended is ignored.
 
-A shell whose streams fail, or whose session ends, is hung up on: the
-server closes its terminal and sends SIGHUP and SIGCONT to the program's
-process group.
+A shell whose streams fail, or whose control connection closes, is hung up
+on: the server closes its terminal and sends SIGHUP and SIGCONT to the
+program's process group.
 
 ### Stream connections
 

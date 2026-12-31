@@ -33,8 +33,10 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // Without draining, which would wait forever for a terminal that has
+        // stopped taking output.
         // SAFETY: as above.
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &self.before) };
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.before) };
     }
 }
 

@@ -263,7 +263,15 @@ enum ServiceCmd {
 fn main() {
     #[cfg(all(feature = "self-update", windows))]
     mjolnir::update::remove_leftover();
-    if let Err(e) = run(Cli::parse().cmd, true) {
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        // A shell's other statuses are the remote command's own.
+        if e.use_stderr() && std::env::args_os().nth(1).is_some_and(|cmd| cmd == "shell") {
+            let _ = e.print();
+            std::process::exit(shell_cli::FAILED);
+        }
+        e.exit()
+    });
+    if let Err(e) = run(cli.cmd, true) {
         eprintln!("mjolnir: error: {}", escape(&format!("{e:#}")));
         std::process::exit(1);
     }
@@ -471,7 +479,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             let status = block_on(shell_cli::run(*args, stopped()));
             std::process::exit(status.unwrap_or_else(|e| {
                 if !terminal::OutputClosed::caused(&e) {
-                    eprintln!("mjolnir: {e:#}");
+                    terminal::complain(format!("mjolnir: {}\n", escape(&format!("{e:#}"))));
                 }
                 shell_cli::FAILED
             }));

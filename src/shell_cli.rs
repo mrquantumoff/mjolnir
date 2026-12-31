@@ -99,11 +99,7 @@ pub struct ShellArgs {
     destination: String,
     /// Command for the remote user's shell, its words joined with spaces;
     /// a login shell without one.
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "COMMAND"
-    )]
+    #[arg(trailing_var_arg = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
 

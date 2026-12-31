@@ -6,14 +6,16 @@
 #[cfg(unix)]
 pub(super) mod host;
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::watch;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::{oneshot, watch};
 
 /// A terminal's size in cells and, when it tells, in pixels, which
 /// programs that draw images ask for.
@@ -88,10 +90,34 @@ impl Exited {
 }
 
 /// The client's input, which also ends when the program has exited: nobody
-/// is left to read what the user types next.
+/// is left to read what the user types next. The input itself then goes to
+/// `rest`.
 pub(super) struct InputUntilExit<R> {
-    pub input: R,
-    pub exited: Exited,
+    input: Option<R>,
+    exited: Exited,
+    rest: Option<oneshot::Sender<R>>,
+}
+
+impl<R> InputUntilExit<R> {
+    pub(super) fn new(input: R, exited: Exited, rest: oneshot::Sender<R>) -> Self {
+        InputUntilExit {
+            input: Some(input),
+            exited,
+            rest: Some(rest),
+        }
+    }
+}
+
+/// Reads on and drops what it reads, until reading fails, as it does when
+/// the user types `~.`. The last output may still be on its way, or stuck.
+pub(super) async fn until_left<R: AsyncRead + Unpin>(
+    rest: oneshot::Receiver<R>,
+) -> Result<Infallible> {
+    if let Ok(mut input) = rest.await {
+        let mut dropped = [0u8; 256];
+        while input.read(&mut dropped).await? > 0 {}
+    }
+    std::future::pending().await
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for InputUntilExit<R> {
@@ -100,10 +126,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for InputUntilExit<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.exited.poll(cx) {
-            return Poll::Ready(Ok(()));
+        let this = &mut *self;
+        if this.exited.poll(cx)
+            && let (Some(input), Some(rest)) = (this.input.take(), this.rest.take())
+        {
+            let _ = rest.send(input);
         }
-        Pin::new(&mut self.input).poll_read(cx, buf)
+        match &mut this.input {
+            Some(input) => Pin::new(input).poll_read(cx, buf),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 

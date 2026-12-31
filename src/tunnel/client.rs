@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -21,7 +22,9 @@ use tokio::time::timeout;
 use super::conn::Conn;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_tcp};
-use super::shell::{Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, WindowSize};
+use super::shell::{
+    Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, WindowSize, until_left,
+};
 use super::spec::{ForwardSpec, HostPort};
 use super::{
     CONNECT_TIMEOUT, GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_any,
@@ -380,9 +383,14 @@ impl TunnelClient {
             started()?;
 
             let exited = watch::Sender::new(false);
-            let input = InputUntilExit {
-                input,
-                exited: Exited::new(exited.subscribe()),
+            let (rest, typed_after) = oneshot::channel();
+            let input = InputUntilExit::new(input, Exited::new(exited.subscribe()), rest);
+            // Only a terminal's user can leave by typing.
+            let left = async {
+                match tty {
+                    Some(_) => until_left(typed_after).await,
+                    None => std::future::pending().await,
+                }
             };
             let budget = match tty {
                 Some(_) if conns == 1 => shared.budget.clone().capped(TTY_BUFFER),
@@ -435,6 +443,7 @@ impl TunnelClient {
                     done.map(|(_, (), status)| status)
                 }
                 never = resizes => never,
+                left = left => left.map(|never| match never {}),
             }
         };
         self.run_with(work).await.map_err(|e| {
@@ -540,15 +549,19 @@ impl Session {
     /// Serves this session on a task of its own until the hop is dropped.
     fn into_hop(self, addr: &HostPort, target: HostPort) -> Hop {
         let shared = self.shared.clone();
-        let (alive, dropped) = oneshot::channel();
+        let (alive, mut dropped) = oneshot::channel::<()>();
         let addr = addr.clone();
         tokio::spawn(async move {
             let (_, mut no_forwards) = mpsc::channel(1);
             let until_dropped = async {
-                let _ = dropped.await;
+                let _ = (&mut dropped).await;
                 Ok(())
             };
-            if let Err(e) = self.run_with(&mut no_forwards, until_dropped).await {
+            let ended = self.run_with(&mut no_forwards, until_dropped).await;
+            // Once the hop is dropped the whole client may be ending, and
+            // the runtime stops this session's tasks in any order.
+            let in_use = matches!(dropped.try_recv(), Err(TryRecvError::Empty));
+            if let (Err(e), true) = (ended, in_use) {
                 eprintln!("mjolnir: jump host {addr}: {e:#}");
             }
         });
@@ -586,7 +599,9 @@ impl Session {
                 cfg.conns <= max_conns,
                 "the server allows at most {max_conns} connections per stream"
             ),
-            Ok(Ok(Some(TunnelMsg::Error { message }))) => bail!("the server said: {message}"),
+            Ok(Ok(Some(TunnelMsg::Error { message }))) => {
+                bail!("the server said: {}", escape(&message))
+            }
             Ok(Ok(other)) => bail!("expected Welcome, got {other:?}"),
             Ok(Err(e)) => return Err(e),
             Err(_) => bail!("the server did not welcome the session"),
@@ -622,9 +637,14 @@ impl Session {
                     remote_addrs.push(addr);
                 }
                 Some(TunnelMsg::ListenFailed { id: got, message }) if got == id => {
-                    bail!("the server cannot listen for -R {spec}: {message}")
+                    bail!(
+                        "the server cannot listen for -R {spec}: {}",
+                        escape(&message)
+                    )
                 }
-                Some(TunnelMsg::Error { message }) => bail!("the server said: {message}"),
+                Some(TunnelMsg::Error { message }) => {
+                    bail!("the server said: {}", escape(&message))
+                }
                 other => bail!("expected Listening, got {other:?}"),
             }
             remote.insert(id, spec.target.clone());

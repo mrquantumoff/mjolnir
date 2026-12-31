@@ -8,9 +8,10 @@ mod sys;
 #[path = "terminal/windows.rs"]
 mod sys;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -37,6 +38,18 @@ impl OutputClosed {
             inner.is_some_and(|inner| inner.is::<OutputClosed>())
         })
     }
+}
+
+/// Writes `message` to stderr as this process's last words. Stderr may be
+/// gone, or a terminal that has stopped taking output, and neither may keep
+/// the process from ending.
+pub fn complain(message: String) {
+    let (written, done) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = io::stderr().write_all(message.as_bytes());
+        drop(written);
+    });
+    let _ = done.recv_timeout(Duration::from_secs(1));
 }
 
 pub fn stdin_is_terminal() -> bool {

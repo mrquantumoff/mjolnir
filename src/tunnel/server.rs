@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::sync::Weak;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +71,10 @@ pub(crate) const CTRL_STALL: Duration = Duration::from_secs(10);
 /// writer blocks (and `CTRL_STALL` fires) when the client stops reading,
 /// rather than the kernel swallowing the whole backlog.
 const CTRL_SEND_BUF: usize = 16 << 10;
+/// How long a shell's streams may take to end once its program has exited
+/// and the client has closed the session.
+#[cfg(unix)]
+const LAST_BYTES: Duration = Duration::from_secs(1);
 /// Longest host name in `Open` and `Listen`, the DNS limit.
 pub(crate) const MAX_HOST_LEN: usize = 255;
 
@@ -1082,12 +1088,30 @@ impl Session {
             let budget = self.budget.clone();
             pump(errors, sink, sockets, crypto, budget).await.map(drop)
         };
+        let exited = AtomicBool::new(false);
         let status = async {
             let status = process.wait().await?;
+            exited.store(true, Relaxed);
             self.send(TunnelMsg::Exited { stream, status }).await?;
             Ok(status)
         };
-        match tokio::try_join!(main, errors, status) {
+        // The streams alone do not show that the client has gone: one whose
+        // input ended earlier looks the same, and so does one whose input
+        // the program does not read.
+        let mut closing = self.closing.subscribe();
+        let gone = async {
+            let _ = closing.wait_for(|&closing| closing).await;
+            if exited.load(Relaxed) {
+                // It may have left with all it wanted.
+                tokio::time::sleep(LAST_BYTES).await;
+            }
+            Err(anyhow!("the client has gone"))
+        };
+        let ended = tokio::select! {
+            ended = async { tokio::try_join!(main, errors, status) } => ended,
+            gone = gone => gone,
+        };
+        match ended {
             Ok((t, (), status)) => eprintln!(
                 "mjolnir: stream {stream} ({what}) exited with {status}, {} to the client, {} from it",
                 human(t.sent),

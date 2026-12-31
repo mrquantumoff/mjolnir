@@ -46,6 +46,35 @@ const SERVICE_ENV: &[&str] = &[
     "WATCHDOG_USEC",
 ];
 
+/// Variables that describe the terminal the server was started from. The
+/// client sends its own `TERM` and `COLORTERM`.
+const TERMINAL_ENV: &[&str] = &[
+    "TERM",
+    "COLORTERM",
+    "TERMCAP",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLUMNS",
+    "LINES",
+    "GPG_TTY",
+    "SSH_TTY",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "WINDOW",
+    "WINDOWID",
+    "VTE_VERSION",
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_LISTEN_ON",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "KONSOLE_VERSION",
+    "KONSOLE_DBUS_SESSION",
+    "WT_SESSION",
+];
+
 /// A started program and its ends of the stream.
 pub struct Program {
     pub process: Process,
@@ -117,7 +146,7 @@ pub fn spawn(request: &ShellRequest) -> Result<Program> {
             command.arg0(login);
         }
     }
-    for name in SERVICE_ENV.iter().chain(&["TERM", "COLORTERM"]) {
+    for name in SERVICE_ENV.iter().chain(TERMINAL_ENV) {
         command.env_remove(name);
     }
     command.env("SHELL", &user.shell).env("HOME", &user.home);
@@ -200,7 +229,13 @@ pub fn spawn(request: &ShellRequest) -> Result<Program> {
     drop(command);
     let pty = Arc::new(pty);
     Ok(Program {
-        input: Box::new(Input::new(PtyWriter(pty.clone()), gone())),
+        input: Box::new(Input::new(
+            PtyWriter {
+                pty: pty.clone(),
+                mid_line: false,
+            },
+            gone(),
+        )),
         output: Box::new(PtyReader {
             pty: pty.clone(),
             exited: gone(),
@@ -410,16 +445,21 @@ impl AsyncRead for PtyReader {
 }
 
 /// What the program reads from its terminal.
-struct PtyWriter(Arc<Pty>);
+struct PtyWriter {
+    pty: Arc<Pty>,
+    /// Whether the last byte written left a line unfinished.
+    mid_line: bool,
+}
 
 impl AsyncWrite for PtyWriter {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
         loop {
-            let mut ready = std::task::ready!(self.0.0.poll_write_ready(cx))?;
+            let mut ready = std::task::ready!(this.pty.0.poll_write_ready(cx))?;
             let wrote = ready.try_io(|fd| {
                 // SAFETY: the kernel reads at most `buf.len()` bytes.
                 let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
@@ -427,7 +467,12 @@ impl AsyncWrite for PtyWriter {
             });
             match wrote {
                 Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
-                Ok(done) => return Poll::Ready(done),
+                Ok(done) => {
+                    if let Ok(n @ 1..) = done {
+                        this.mid_line = !matches!(buf[n - 1], b'\r' | b'\n');
+                    }
+                    return Poll::Ready(done);
+                }
                 Err(_not_ready) => {}
             }
         }
@@ -438,10 +483,11 @@ impl AsyncWrite for PtyWriter {
     }
 
     /// A terminal has no end of input to close, so the client's end is typed
-    /// as Ctrl-D.
+    /// as Ctrl-D. In the middle of a line the first one only hands over what
+    /// the line has so far.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        const CTRL_D: &[u8] = &[4];
-        self.poll_write(cx, CTRL_D).map_ok(drop)
+        let ctrl_d: &[u8] = if self.mid_line { &[4, 4] } else { &[4] };
+        self.poll_write(cx, ctrl_d).map_ok(drop)
     }
 }
 
