@@ -222,6 +222,8 @@ fn size() -> WindowSize {
 /// Completes when this process is told to go in a way that would leave the
 /// terminal raw.
 pub async fn terminated() -> &'static str {
+    // Before the handler goes in: under nohup a hangup must end nothing.
+    let stays = ignored(libc::SIGHUP);
     let (Ok(mut term), Ok(mut hangup)) = (
         signal(SignalKind::terminate()),
         signal(SignalKind::hangup()),
@@ -230,6 +232,15 @@ pub async fn terminated() -> &'static str {
     };
     tokio::select! {
         _ = term.recv() => "SIGTERM",
-        _ = hangup.recv() => "SIGHUP",
+        _ = hangup.recv(), if !stays => "SIGHUP",
+    }
+}
+
+fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: the kernel fills one `sigaction`.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
     }
 }

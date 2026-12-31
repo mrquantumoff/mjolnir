@@ -162,6 +162,7 @@ enum Cmd {
     /// Takes ssh's options where they apply. Exits with the command's
     /// status, or with 255 if mjolnir itself fails. On a terminal, `~.` at
     /// the start of a line disconnects and `~~` types one `~`.
+    #[command(args_override_self = true)]
     Shell(Box<shell_cli::ShellArgs>),
     /// Accept tunnel clients and carry their forwards and shells.
     TunnelServer {
@@ -733,7 +734,7 @@ const MIB: f64 = (1 << 20) as f64;
 async fn stopped() {
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("mjolnir: interrupted, closing");
+            terminal::complain("mjolnir: interrupted, closing\n".into());
             shutdown::request();
         }
     });

@@ -370,9 +370,11 @@ fn parse_entry(line: &str) -> Result<AuthorizedKey> {
 }
 
 /// Whether a line's first token is options rather than a key: `name=` with
-/// something other than base64 padding after the `=`, or a bare option name.
+/// something other than base64 padding after the `=`, a bare option name, or
+/// anything with a comma, which no key has.
 fn looks_like_options(token: &str) -> bool {
     match token.split_once('=') {
+        _ if token.contains(',') => true,
         Some((name, value)) => {
             !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphabetic())
@@ -608,6 +610,11 @@ mod tests {
             vec![KeyOption::PermitOpen("a b:1".into())]
         );
         assert!(entries[2].options.is_empty());
+        let entries = parse_authorized_entries(&format!("shell,permitopen=\"x:1\" {a}")).unwrap();
+        assert_eq!(
+            entries[0].options,
+            vec![KeyOption::Shell, KeyOption::PermitOpen("x:1".into())]
+        );
     }
 
     /// A shared file: a key restricted to tunnels must not become a file
@@ -642,6 +649,7 @@ mod tests {
         let a = PrivateKey::generate().public_key();
         for (line, want) in [
             (format!("permitopn=\"x:1\" {a}"), "unknown option"),
+            (format!("shel,transfer {a}"), "unknown option"),
             (format!("permitopen {a}"), "needs a value"),
             (format!("permitopen=\"x:1 {a}"), "unterminated"),
             ("permitopen=x:1".to_string(), "no key"),

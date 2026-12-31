@@ -841,10 +841,14 @@ fn close_stdout() {
 
 impl Dialer {
     async fn resolve(addr: &str) -> Result<Self> {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
-            .await
-            .with_context(|| format!("resolving {addr}"))?
-            .collect();
+        // Without the brackets of an IPv6 address, which hide its zone.
+        let found = match addr.parse::<HostPort>() {
+            Ok(HostPort { host, port }) => tokio::net::lookup_host((host, port))
+                .await
+                .map(Vec::from_iter),
+            Err(_) => tokio::net::lookup_host(addr).await.map(Vec::from_iter),
+        };
+        let addrs: Vec<SocketAddr> = found.with_context(|| format!("resolving {addr}"))?;
         ensure!(!addrs.is_empty(), "{addr} resolved to no addresses");
         Ok(Dialer::Direct(addrs))
     }

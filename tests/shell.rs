@@ -253,6 +253,17 @@ async fn a_terminal_echoes_interrupts_and_ends_on_ctrl_d() {
     assert_eq!(status, 0);
 }
 
+/// A program may let go of its terminal before it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_terminal_does_not_hang_up() {
+    let key = PrivateKey::generate();
+    let server = shell_server(&key).await;
+    let command = "echo hi; exec <&- >&- 2>&-; sleep 0.5; exit 5";
+    let mut run = start(cfg(&server, &key, 1), request(command, true)).await;
+    run.input = None;
+    assert_eq!(run.finish().await.2, 5);
+}
+
 /// Without a command the program is the user's login shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_command_gives_a_login_shell() {
@@ -692,6 +703,23 @@ async fn the_cli_takes_sshs_options() {
         err.contains(&format!("runs shells as {me}, not as someone-else")),
         "{err}"
     );
+    // Under nohup a hangup ends nothing.
+    let mut nohup = tokio::process::Command::new("nohup")
+        .arg(env!("CARGO_BIN_EXE_mjolnir"))
+        .args(["shell", "-oConnectTimeout=20", "-i"])
+        .arg(cli.dir.path().join("key"))
+        .arg(format!("-oUserKnownHostsFile={}", known_hosts.display()))
+        .args(["-p", &port, "127.0.0.1", "echo up; sleep 1; exit 6"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = nohup.stdout.take().unwrap();
+    out.read_exact(&mut [0; 3]).await.unwrap();
+    unsafe { libc::kill(nohup.id().unwrap() as i32, libc::SIGHUP) };
+    let status = timeout(LIMIT, nohup.wait()).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(6));
     // A key is never trusted for having been offered.
     let out = run(&["-p", "1", "127.0.0.1", "true"]).await;
     assert_eq!(out.status.code(), Some(255));

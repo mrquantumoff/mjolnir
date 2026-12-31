@@ -1069,7 +1069,11 @@ impl Session {
             errors,
             pty,
         } = program;
-        let _terminal = pty.map(|pty| Terminal::register(&self, stream, &pty));
+        // `pty` stays here to the end: a program may let go of its terminal
+        // before it exits, and losing the last of this side hangs up on it.
+        let _terminal = pty
+            .as_ref()
+            .map(|pty| Terminal::register(&self, stream, pty));
         eprintln!("mjolnir: stream {stream} ({what}) started");
         let crypto =
             |stream, conns| StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);

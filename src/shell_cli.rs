@@ -5,41 +5,45 @@
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{ArgAction, Args};
 
 use mjolnir::keys::{default_key_path, default_known_hosts_path, known_host_key};
+use mjolnir::printable::escape;
 use mjolnir::tunnel::{self, ForwardSpec, HostPort, Jump, ShellRequest, TunnelClient};
 use mjolnir::{Cipher, PrivateKey, PublicKey, terminal};
 
 /// How `mjolnir shell` exits when it fails itself, as ssh does.
 pub const FAILED: i32 = 255;
 
+/// A program that runs ssh and the script it runs in ssh's place may both
+/// give an option. As with ssh, the first value counts, so these are lists.
 #[derive(Args)]
 pub struct ShellArgs {
     /// Private key file [default: mjolnir.key in the config directory]
-    #[arg(short = 'i', long = "key", value_name = "PATH")]
-    key: Option<PathBuf>,
+    #[arg(short = 'i', long = "key", value_name = "PATH", action = ArgAction::Append)]
+    key: Vec<PathBuf>,
     /// The server's public key [default: its line in known_hosts in the
     /// config directory]
     #[arg(long, value_name = "KEY")]
     peer: Option<PublicKey>,
     /// Port of the server [default: 7778]
-    #[arg(short = 'p', long)]
-    port: Option<u16>,
+    #[arg(short = 'p', long, action = ArgAction::Append)]
+    port: Vec<u16>,
     /// User to run as. The server refuses any but its own.
-    #[arg(short = 'l', long = "login", value_name = "USER")]
-    user: Option<String>,
+    #[arg(short = 'l', long = "login", value_name = "USER", action = ArgAction::Append)]
+    user: Vec<String>,
     /// Go through other tunnel servers: [KEY@]HOST[:PORT], separated by
     /// commas or repeated, first hop first.
     #[arg(short = 'J', long = "jump", value_name = "HOP", value_delimiter = ',')]
     jumps: Vec<String>,
     /// Run a command on a terminal; twice, even if stdin is not one.
-    #[arg(short = 't', action = ArgAction::Count)]
+    #[arg(short = 't', action = ArgAction::Count, overrides_with = "no_tty")]
     tty: u8,
     /// Run without a terminal.
-    #[arg(short = 'T', conflicts_with = "tty")]
+    #[arg(short = 'T', overrides_with = "tty")]
     no_tty: bool,
     /// Read nothing from stdin.
     #[arg(short = 'n')]
@@ -61,11 +65,11 @@ pub struct ShellArgs {
     stdio: Option<HostPort>,
     /// Character that, typed at the start of a line, makes `.` disconnect;
     /// `none` for no such character [default: ~]
-    #[arg(short = 'e', value_name = "CHAR")]
-    escape: Option<EscapeChar>,
+    #[arg(short = 'e', value_name = "CHAR", action = ArgAction::Append)]
+    escape: Vec<EscapeChar>,
     /// `aes256gcm`, `chacha20poly1305`, or ssh's names for them.
-    #[arg(short = 'c', long, value_parser = parse_cipher)]
-    cipher: Option<Cipher>,
+    #[arg(short = 'c', long, value_parser = parse_cipher, action = ArgAction::Append)]
+    cipher: Vec<Cipher>,
     /// Connections to stripe each stream across.
     #[arg(long, default_value_t = 1)]
     connections: u32,
@@ -137,13 +141,13 @@ const IGNORED_OPTIONS: &[&str] = &[
     "addkeystoagent",
     "batchmode",
     "checkhostip",
-    "ciphers",
     "compression",
     "connectionattempts",
-    "connecttimeout",
     "controlmaster",
     "controlpath",
     "controlpersist",
+    // A forward that cannot be set up always ends the client.
+    "exitonforwardfailure",
     "forwardagent",
     "forwardx11",
     "hostkeyalgorithms",
@@ -164,6 +168,13 @@ const IGNORED_OPTIONS: &[&str] = &[
     "updatehostkeys",
     "visualhostkey",
 ];
+
+/// What only `-o` can say.
+#[derive(Default)]
+struct Named {
+    known_hosts: Option<PathBuf>,
+    connect_timeout: Option<Duration>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TtyWish {
@@ -195,30 +206,36 @@ fn parse_destination(s: &str) -> Result<(Option<&str>, String, Option<u16>)> {
 
 impl ShellArgs {
     /// Fills in what `-o` options say and the command line does not.
-    fn apply_options(&mut self) -> Result<Option<PathBuf>> {
-        let mut known_hosts = None;
+    /// Returns the options that have no letter.
+    fn apply_options(&mut self) -> Result<Named> {
+        let mut named = Named::default();
         let mut tty = None;
         for option in std::mem::take(&mut self.options) {
+            // NAME=VALUE, NAME VALUE, or NAME = VALUE.
             let (name, value) = option
-                .split_once(['=', ' '])
+                .trim()
+                .split_once(|c: char| c == '=' || c.is_whitespace())
                 .with_context(|| format!("-o {option}: not KEY=VALUE"))?;
-            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            let (name, value) = (name.to_ascii_lowercase(), value.trim_start());
+            let value = value.strip_prefix('=').unwrap_or(value).trim();
             let bad = || format!("-o {option}");
             let off = matches!(value.to_ascii_lowercase().as_str(), "no" | "none" | "false");
             match name.as_str() {
-                "port" if self.port.is_none() => {
-                    self.port = Some(value.parse().with_context(bad)?);
+                "port" => self.port.push(value.parse().with_context(bad)?),
+                "user" => self.user.push(value.into()),
+                "identityfile" => self.key.push(expand_home(value)?),
+                "escapechar" => self.escape.push(value.parse().with_context(bad)?),
+                "ciphers" => self.cipher.push(parse_cipher(value).with_context(bad)?),
+                "userknownhostsfile" if named.known_hosts.is_none() => {
+                    named.known_hosts = Some(expand_home(value)?);
                 }
-                "user" if self.user.is_none() => self.user = Some(value.into()),
-                "identityfile" if self.key.is_none() => self.key = Some(expand_home(value)?),
-                "userknownhostsfile" if known_hosts.is_none() => {
-                    known_hosts = Some(expand_home(value)?);
+                "connecttimeout" if named.connect_timeout.is_none() && !off => {
+                    let seconds = value.parse().with_context(bad)?;
+                    named.connect_timeout = Some(Duration::from_secs(seconds));
                 }
-                "proxyjump" if self.jumps.is_empty() && !off => {
+                // `none` stays in the list, so that a later one is not first.
+                "proxyjump" if self.jumps.is_empty() => {
                     self.jumps = value.split(',').map(String::from).collect();
-                }
-                "escapechar" if self.escape.is_none() => {
-                    self.escape = Some(value.parse().with_context(bad)?);
                 }
                 "requesttty" if tty.is_none() => {
                     tty = Some(match value.to_ascii_lowercase().as_str() {
@@ -229,9 +246,7 @@ impl ShellArgs {
                         _ => bail!("-o {option}: not auto, no, yes, or force"),
                     });
                 }
-                // The first value counts, as with ssh.
-                "port" | "user" | "identityfile" | "userknownhostsfile" | "proxyjump"
-                | "escapechar" | "requesttty" => {}
+                "userknownhostsfile" | "connecttimeout" | "proxyjump" | "requesttty" => {}
                 // Turning on something mjolnir lacks must not pass silently.
                 "forwardagent" | "forwardx11" if !off => {
                     bail!("-o {option}: mjolnir does not forward this")
@@ -258,7 +273,20 @@ impl ShellArgs {
                 Some(TtyWish::Auto) | None => {}
             }
         }
-        Ok(known_hosts)
+        Ok(named)
+    }
+
+    /// The private key. mjolnir offers one, where ssh tries each in turn.
+    fn load_key(&self) -> Result<PrivateKey> {
+        let Some(path) = self.key.first() else {
+            let path = default_key_path()?;
+            return PrivateKey::load(&path).context("no -i, and the default key does not load");
+        };
+        ensure!(
+            self.key.iter().all(|other| other == path),
+            "mjolnir offers one key, and -i and IdentityFile name several"
+        );
+        PrivateKey::load(path)
     }
 
     fn wants_tty(&self) -> TtyWish {
@@ -282,19 +310,24 @@ fn expand_home(path: &str) -> Result<PathBuf> {
     }
 }
 
-/// The key pinned for `host:port` in the known-hosts file.
-fn pinned(known_hosts: &Path, addr: &HostPort) -> Result<PublicKey> {
-    known_host_key(known_hosts, addr)?.with_context(|| {
+/// The key pinned for `addr` in the known-hosts file. `or` is the other way
+/// to give it.
+fn pinned(known_hosts: Option<&Path>, addr: &HostPort, or: &str) -> Result<PublicKey> {
+    let path = match known_hosts {
+        Some(path) => path.to_path_buf(),
+        None => default_known_hosts_path()?,
+    };
+    known_host_key(&path, addr)?.with_context(|| {
         format!(
-            "the public key of {addr} is not known. Get it from the server, not over this \
-             network, then add the line\n    {addr} PUBLIC_KEY\nto {}, or pass --peer",
-            known_hosts.display()
+            "the public key of {addr} is not known: get it from the server, not over this \
+             network, and add the line \"{addr} PUBLIC_KEY\" to {}, or {or}",
+            path.display()
         )
     })
 }
 
 /// `[KEY@]HOST[:PORT]`, or with a user name, which a hop has no use for.
-fn parse_jump(s: &str, known_hosts: &Path) -> Result<Jump> {
+fn parse_jump(s: &str, known_hosts: Option<&Path>) -> Result<Jump> {
     let (before, host, port) = parse_destination(s).with_context(|| format!("-J {s}"))?;
     let addr = HostPort {
         host,
@@ -302,7 +335,12 @@ fn parse_jump(s: &str, known_hosts: &Path) -> Result<Jump> {
     };
     let peer = match before.map(PublicKey::from_str) {
         Some(Ok(key)) => key,
-        _ => pinned(known_hosts, &addr).with_context(|| format!("-J {s}"))?,
+        // A mistyped key, which must not turn into a user nobody asked for.
+        Some(Err(e)) if before.is_some_and(|b| b.len() > 32 || b.contains(['=', '+', '/'])) => {
+            return Err(e).with_context(|| format!("-J {s}"));
+        }
+        _ => pinned(known_hosts, &addr, &format!("write -J KEY@{addr}"))
+            .with_context(|| format!("-J {s}"))?,
     };
     Ok(Jump { addr, peer })
 }
@@ -322,21 +360,21 @@ fn subsystem(command: &[String]) -> Result<String> {
 /// Runs what the command line asks for, and returns the status to exit
 /// with.
 pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Result<i32> {
-    let known_hosts = match args.apply_options()? {
-        Some(path) => path,
-        None => default_known_hosts_path()?,
-    };
+    let named = args.apply_options()?;
+    let known_hosts = named.known_hosts.as_deref();
     let (user, host, port) = parse_destination(&args.destination)?;
     ensure!(
-        port.is_none() || args.port.is_none() || port == args.port,
+        port.is_none() || args.port.is_empty() || port.as_ref() == args.port.first(),
         "{} and -p name different ports",
         args.destination
     );
     let addr = HostPort {
         host,
-        port: port.or(args.port).unwrap_or(tunnel::DEFAULT_PORT),
+        port: port
+            .or(args.port.first().copied())
+            .unwrap_or(tunnel::DEFAULT_PORT),
     };
-    let user = args.user.clone().or(user.map(String::from));
+    let user = args.user.first().cloned().or(user.map(String::from));
     if args.print_config {
         if let Some(user) = user {
             println!("user {user}");
@@ -344,16 +382,10 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         println!("hostname {}\nport {}", addr.host, addr.port);
         return Ok(0);
     }
-    let key = match &args.key {
-        Some(path) => PrivateKey::load(path)?,
-        None => {
-            let path = default_key_path()?;
-            PrivateKey::load(&path).context("no -i, and the default key does not load")?
-        }
-    };
+    let key = args.load_key()?;
     let peer = match args.peer {
         Some(peer) => peer,
-        None => pinned(&known_hosts, &addr)?,
+        None => pinned(known_hosts, &addr, "pass --peer")?,
     };
     let jumps = args.jumps.iter().filter(|hop| *hop != "none");
     let cfg = tunnel::ClientConfig {
@@ -361,17 +393,38 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         key,
         peer,
         jumps: jumps
-            .map(|hop| parse_jump(hop, &known_hosts))
+            .map(|hop| parse_jump(hop, known_hosts))
             .collect::<Result<_>>()?,
-        cipher: args.cipher.unwrap_or_default(),
+        cipher: args.cipher.first().copied().unwrap_or_default(),
         conns: args.connections,
         local: std::mem::take(&mut args.local),
         remote: std::mem::take(&mut args.remote),
         verbose: args.verbose > 0,
     };
     let work = async {
-        let client = TunnelClient::connect(cfg).await?;
+        let picked: Vec<_> = cfg
+            .remote
+            .iter()
+            .map(|spec| spec.listen.port == 0)
+            .collect();
+        let connecting = TunnelClient::connect(cfg);
+        let client = match named.connect_timeout {
+            Some(limit) => tokio::time::timeout(limit, connecting)
+                .await
+                .map_err(|_| anyhow!("no connection within {limit:?}"))??,
+            None => connecting.await?,
+        };
+        // Nobody else can say which port the server picked.
+        for (addr, _) in client.remote_addrs().iter().zip(picked).filter(|(_, p)| *p) {
+            if args.quiet == 0 && args.verbose == 0 {
+                eprintln!("mjolnir: the server listens on {}", escape(addr));
+            }
+        }
         if let Some(target) = args.stdio.clone() {
+            if args.no_stdin {
+                let (input, output) = (tokio::io::empty(), terminal::output());
+                return client.carry(target, input, output).await.map(|_| 0);
+            }
             return client.stdio(target).await.map(|_| 0);
         }
         if args.no_command {
@@ -430,7 +483,7 @@ async fn shell(client: TunnelClient, args: &ShellArgs, user: Option<String>) -> 
         return client.shell(request, input, out, err, size, started).await;
     }
     // As with ssh, only a terminal has the escape.
-    let escape = args.escape.unwrap_or(EscapeChar(Some(b'~'))).0;
+    let escape = args.escape.first().map_or(Some(b'~'), |c| c.0);
     let escape = escape.filter(|_| tty && on_terminal);
     let input = terminal::Escape::new(terminal::input(tty && on_terminal), escape);
     client.shell(request, input, out, err, size, started).await
@@ -442,7 +495,9 @@ mod tests {
 
     use super::*;
 
+    // As `Cmd::Shell` has it.
     #[derive(Parser)]
+    #[command(args_override_self = true)]
     struct Line {
         #[command(flatten)]
         args: ShellArgs,
@@ -479,7 +534,7 @@ mod tests {
     #[test]
     fn options_end_where_the_command_starts() {
         let args = parse(&["-p", "9", "vps", "-v", "ls", "-la", "-p", "--", "x"]);
-        assert_eq!((args.port, args.verbose), (Some(9), 1));
+        assert_eq!((&args.port[..], args.verbose), (&[9][..], 1));
         assert_eq!(args.command, ["ls", "-la", "-p", "--", "x"]);
         assert_eq!(parse(&["-tt", "vps"]).wants_tty(), TtyWish::Force);
         assert_eq!(parse(&["-t", "vps", "top"]).wants_tty(), TtyWish::Yes);
@@ -500,7 +555,7 @@ mod tests {
             ".",
             "/x",
         ]);
-        assert_eq!(args.user.as_deref(), Some("user"));
+        assert_eq!(args.user, ["user"]);
         assert_eq!(
             args.command.join(" "),
             "rsync --server --sender -e.LsfxCIvu . /x"
@@ -551,7 +606,7 @@ mod tests {
             "ProxyJump j",
             "h",
         ]);
-        assert_eq!((args.port, args.user.as_deref()), (Some(1), Some("a")));
+        assert_eq!((args.port[0], &args.user[0][..]), (1, "a"));
         assert_eq!(args.jumps, ["j"]);
         assert_eq!(
             parse(&["-oRequestTTY=force", "h"]).wants_tty(),
@@ -561,12 +616,61 @@ mod tests {
             parse(&["-T", "-oRequestTTY=force", "h"]).wants_tty(),
             TtyWish::No
         );
-        for bad in ["ForwardAgent=yes", "ProxyCommand=nc h 1", "Bogus=1", "Port"] {
+        let args = parse(&["-oProxyJump = none", "-oProxyJump=j", "h"]);
+        assert_eq!(args.jumps, ["none"]);
+        let args = parse(&[
+            "-L",
+            "1:h:1",
+            "-oClearAllForwardings = no",
+            "-oPort = 5",
+            "h",
+        ]);
+        assert_eq!((args.local.len(), args.port[0]), (1, 5));
+        let args = parse(&["-oCiphers=chacha20-poly1305@openssh.com", "h"]);
+        assert_eq!(args.cipher, [Cipher::ChaCha20Poly1305]);
+        for bad in [
+            "ForwardAgent=yes",
+            "ForwardAgent = yes",
+            "ProxyCommand=nc h 1",
+            "Ciphers=rot13",
+            "Bogus=1",
+            "Port",
+        ] {
             let mut args = Line::try_parse_from(["shell", "-o", bad, "h"])
                 .unwrap()
                 .args;
             assert!(args.apply_options().is_err(), "{bad}");
         }
+    }
+
+    /// As when both a script and the program that runs it give an option.
+    #[test]
+    fn repeated_options_are_taken_as_ssh_takes_them() {
+        let args = parse(&[
+            "-p", "1", "-p", "2", "-l", "a", "-l", "b", "-x", "-x", "-n", "-n", "-C", "-C", "h",
+        ]);
+        assert_eq!((args.port[0], &args.user[0][..]), (1, "a"));
+        assert!(args.no_stdin);
+        let wish = |line: &[&str]| parse(line).wants_tty();
+        assert_eq!(wish(&["-T", "-t", "h"]), TtyWish::Yes);
+        assert_eq!(wish(&["-t", "-T", "h"]), TtyWish::No);
+        assert_eq!(wish(&["-t", "-t", "h"]), TtyWish::Force);
+        assert!(parse(&["-i", "a", "-i", "b", "h"]).load_key().is_err());
+    }
+
+    #[test]
+    fn a_mistyped_jump_key_is_no_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let key = PrivateKey::generate().public_key();
+        std::fs::write(&known_hosts, format!("hop {key}\n")).unwrap();
+        let jump = |s: &str| parse_jump(s, Some(&known_hosts)).map(|jump| jump.peer);
+        assert_eq!(jump("hop").unwrap(), key);
+        assert_eq!(jump("me@hop").unwrap(), key);
+        assert_eq!(jump(&format!("{key}@other")).unwrap(), key);
+        let cut = &key.to_string()[1..];
+        assert!(jump(&format!("{cut}@hop")).is_err());
+        assert!(jump("other").is_err());
     }
 
     #[test]

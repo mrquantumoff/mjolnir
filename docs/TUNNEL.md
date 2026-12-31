@@ -145,9 +145,13 @@ options where they apply, with ssh's meaning:
 | `-e CHAR` | `~` | escape character, `^X` for a control character, or `none` |
 | `-c, --cipher NAME` | as for `tunnel` | also takes ssh's names, such as `aes256-gcm@openssh.com` |
 | `-s` | | the command is a subsystem; only `sftp`, where the server has OpenSSH's `sftp-server` |
-| `-o KEY=VALUE` | | `Port`, `User`, `IdentityFile`, `UserKnownHostsFile`, `ProxyJump`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings` |
+| `-o KEY=VALUE` | | `Port`, `User`, `IdentityFile`, `UserKnownHostsFile`, `ProxyJump`, `RequestTTY`, `EscapeChar`, `Ciphers`, `ConnectTimeout`, `ClearAllForwardings` |
 | `-v` | off | log every stream |
 | `--connections N` | `1` | connections per stream, 1 to 32; `-n` in `tunnel` |
+
+An option given twice counts as it does for ssh, the first value mostly.
+Only one private key is offered, so naming two is an error. A command must
+be UTF-8.
 
 `-q`, `-C`, `-x`, `-a`, `-k`, and `-o` options that change nothing here,
 such as `BatchMode` and `ServerAliveInterval`, are taken and ignored.
