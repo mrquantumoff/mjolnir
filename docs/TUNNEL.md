@@ -203,12 +203,14 @@ The pauses between keys can tell a listener on the network about what is
 typed. So while you type in a terminal, the client sends one frame every
 20 ms, with or without a key in it, until 1 to 3 seconds after the last
 key, and the server answers each with one of its own, with or without an
-echo. All frames of one direction have the same size, and a password prompt
-looks like any other typing. That there is typing, and for how long, still
-shows, and so does what goes out at once because it is large: a paste of
-more than 254 bytes or a redraw of more than 1022. A key waits up to 20 ms
-for its frame and an echo 5 ms more. `-o ObscureKeystrokeTiming=no` turns
-this off, and `interval:MS` sets the time between frames, as with ssh.
+echo. Frames with keys and small echoes have the same size as those with
+nothing, and a password prompt looks like any other typing. That there is
+typing, and for how long, still shows, and so does anything larger: more
+than 62 bytes typed or 254 bytes of output within one interval, as with a
+paste or a command's output, take a larger frame, and more than 254 or 1022
+go out at once. A key waits up to 20 ms for its frame and an echo 5 ms more.
+`-o ObscureKeystrokeTiming=no` turns this off, and `interval:MS` sets the
+time between frames, as with ssh.
 
 Leave out `-t` for piped input. A terminal has no end of input, so there
 the end is only typed, as Ctrl-D, and a program that is still starting or

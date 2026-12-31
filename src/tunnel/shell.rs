@@ -13,10 +13,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
-use tokio::sync::{oneshot, watch};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::watch;
 
 /// A terminal's size in cells and, when it tells, in pixels, which
 /// programs that draw images ask for.
@@ -95,34 +95,19 @@ impl Exited {
 }
 
 /// The client's input, which also ends when the program has exited: nobody
-/// is left to read what the user types next. The input itself then goes to
-/// `rest`.
+/// is left to read what comes next.
 pub(super) struct InputUntilExit<R> {
     input: Option<R>,
     exited: Exited,
-    rest: Option<oneshot::Sender<R>>,
 }
 
 impl<R> InputUntilExit<R> {
-    pub(super) fn new(input: R, exited: Exited, rest: oneshot::Sender<R>) -> Self {
+    pub(super) fn new(input: R, exited: Exited) -> Self {
         InputUntilExit {
             input: Some(input),
             exited,
-            rest: Some(rest),
         }
     }
-}
-
-/// Reads on and drops what it reads, until reading fails, as it does when
-/// the user types `~.`. The last output may still be on its way, or stuck.
-pub(super) async fn until_left<R: AsyncRead + Unpin>(
-    rest: oneshot::Receiver<R>,
-) -> Result<Infallible> {
-    if let Ok(mut input) = rest.await {
-        let mut dropped = [0u8; 256];
-        while input.read(&mut dropped).await? > 0 {}
-    }
-    std::future::pending().await
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for InputUntilExit<R> {
@@ -132,10 +117,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for InputUntilExit<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if this.exited.poll(cx)
-            && let (Some(input), Some(rest)) = (this.input.take(), this.rest.take())
-        {
-            let _ = rest.send(input);
+        if this.exited.poll(cx) {
+            this.input = None;
         }
         match &mut this.input {
             Some(input) => Pin::new(input).poll_read(cx, buf),
@@ -144,9 +127,70 @@ impl<R: AsyncRead + Unpin> AsyncRead for InputUntilExit<R> {
     }
 }
 
+/// Most typed bytes held while the connection takes no more.
+pub(super) const TYPED_AHEAD: usize = 1 << 20;
+
+/// Passes on what the user types, and fails when reading it does, as after
+/// `~.`. Runs apart from the stream, so that is noticed even when the stream
+/// is stuck or nobody reads `typed` any more.
+pub(super) async fn read_ahead(
+    mut input: impl AsyncRead + Unpin,
+    mut typed: impl AsyncWrite + Unpin,
+) -> Result<Infallible> {
+    let mut buf = vec![0; 16 << 10];
+    loop {
+        let n = input
+            .read(&mut buf)
+            .await
+            .context("reading the local connection")?;
+        // What comes after the program's exit is dropped.
+        if n == 0 {
+            let _ = typed.shutdown().await;
+            return std::future::pending().await;
+        }
+        let _ = typed.write_all(&buf[..n]).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tokio::io::duplex;
+    use tokio::time::timeout;
+
     use super::*;
+
+    /// Input that fails after `n` bytes, as the terminal's does on `~.`.
+    struct Leaves(usize);
+
+    impl AsyncRead for Leaves {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.0 == 0 {
+                return Poll::Ready(Err(io::Error::other("left")));
+            }
+            let n = self.0.min(buf.remaining());
+            buf.put_slice(&vec![b'x'; n]);
+            self.0 -= n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_can_leave_whether_or_not_the_input_is_taken() {
+        let limit = Duration::from_secs(10);
+        let (typed, stuck) = duplex(TYPED_AHEAD);
+        let left = timeout(limit, read_ahead(Leaves(TYPED_AHEAD), typed)).await;
+        assert!(left.expect("stuck").is_err());
+        drop(stuck);
+
+        let (typed, exited) = duplex(TYPED_AHEAD);
+        drop(exited);
+        let left = timeout(limit, read_ahead(Leaves(3 * TYPED_AHEAD), typed)).await;
+        assert!(left.expect("stuck").is_err());
+    }
 
     #[test]
     fn only_terminal_and_locale_variables_cross() {

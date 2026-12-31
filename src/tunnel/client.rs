@@ -26,7 +26,8 @@ use super::pump::{
     BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_covered, pump_tcp,
 };
 use super::shell::{
-    Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, WindowSize, until_left,
+    Exited, InputUntilExit, MAX_COMMAND_LEN, ShellRequest, TTY_BUFFER, TYPED_AHEAD, WindowSize,
+    read_ahead,
 };
 use super::spec::{ForwardSpec, HostPort};
 use super::{
@@ -386,15 +387,21 @@ impl TunnelClient {
             started()?;
 
             let exited = watch::Sender::new(false);
-            let (rest, typed_after) = oneshot::channel();
-            let input = InputUntilExit::new(input, Exited::new(exited.subscribe()), rest);
             // Only a terminal's user can leave by typing.
+            let (input, left): (Box<dyn AsyncRead + Unpin + Send>, _) = match tty {
+                Some(_) => {
+                    let (ahead, typed) = tokio::io::duplex(TYPED_AHEAD);
+                    (Box::new(typed), Some(read_ahead(input, ahead)))
+                }
+                None => (Box::new(input), None),
+            };
             let left = async {
-                match tty {
-                    Some(_) => until_left(typed_after).await,
+                match left {
+                    Some(left) => left.await,
                     None => std::future::pending().await,
                 }
             };
+            let input = InputUntilExit::new(input, Exited::new(exited.subscribe()));
             let budget = match tty {
                 Some(_) if conns == 1 => shared.budget.clone().capped(TTY_BUFFER),
                 _ => shared.budget.clone(),

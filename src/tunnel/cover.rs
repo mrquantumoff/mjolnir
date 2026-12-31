@@ -10,8 +10,8 @@
 //! So a listener sees that somebody types, and for how long, but not which
 //! frames carry a key or an echo.
 //!
-//! What is too large for this, such as a paste or a redrawn screen, goes out
-//! at once, and shows.
+//! What is too large for this shows: it takes a larger frame, or, such as a
+//! long paste or a redrawn screen, goes out at once.
 
 use std::collections::VecDeque;
 use std::time::Duration;

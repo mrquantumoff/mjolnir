@@ -32,8 +32,9 @@ writes no login records, so run it as the user you want shells for rather
 than as root. See [Permissions](TUNNEL.md#permissions).
 
 A listener on the network sees how much goes each way and when, but not
-which packets carry a key or an echo while someone types in a `mjolnir
-shell` terminal ([TUNNEL.md](TUNNEL.md#typing)). Forwarded ports and
+which packets carry a key or its echo while someone types in a `mjolnir
+shell` terminal. Larger input and output there still show
+([TUNNEL.md](TUNNEL.md#shells)). Forwarded ports and
 commands without a terminal have no such cover.
 
 A rejected handshake leaves no files behind, and the receiver keeps
