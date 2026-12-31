@@ -15,6 +15,9 @@ A stream travels over its own K TCP connections to the server:
 The client always opens every connection, so only the server has to be
 reachable, and `-R` works from behind NAT.
 
+`mjolnir shell` runs a [shell](#shells) on the same server, as a stream
+whose far end is a program instead of a TCP connection.
+
 ## Quick start
 
 On the server host, allow the client's key and say what it may reach:
@@ -39,6 +42,10 @@ mjolnir tunnel server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
 mjolnir tunnel server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
     -n 8 -L 9000:backup.internal:9000
 
+# Through a relay that can reach the server.
+mjolnir tunnel inner.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
+    -J <RELAY_PUBLIC_KEY>@relay.example:7778 -L 15432:db.internal:5432
+
 # As an ssh ProxyCommand: stdin and stdout become one stream.
 ssh -o ProxyCommand="mjolnir tunnel relay:7778 --key client.key --peer <KEY> -W %h:%p" host
 ```
@@ -54,6 +61,7 @@ ssh -o ProxyCommand="mjolnir tunnel relay:7778 --key client.key --peer <KEY> -W 
 | `-L, --local SPEC` | | `[BIND:]PORT:HOST:HOSTPORT`: listen on `BIND:PORT` here; each connection reaches `HOST:HOSTPORT` from the server; repeatable |
 | `-R, --remote SPEC` | | `[BIND:]PORT:HOST:HOSTPORT`: the server listens on `BIND:PORT`; each connection reaches `HOST:HOSTPORT` from here; repeatable |
 | `-W, --stdio HOST:PORT` | | carry one stream over stdin and stdout to `HOST:PORT` from the server; exits 0 once both directions have ended and the server has written everything to the target, and closes stdout as soon as the target's end arrives |
+| `-J, --jump KEY@HOST:PORT` | | reach the server through this tunnel server, as described under [Jump hosts](#jump-hosts); repeatable, first hop first |
 | `-n, --connections N` | `1` | connections per stream, 1 to 32 |
 | `--cipher NAME` | `aes256gcm` | `aes256gcm` or `chacha20poly1305`, for stream frames; the default is `chacha20poly1305` on a Windows ARM64 CPU without the Cryptography Extension |
 | `--reconnect` | off | when a session ends, set up a new one, as described below; not with `-W` |
@@ -93,6 +101,7 @@ session limit reached, and the client keeps retrying.
 | `--listen ADDR` | `0.0.0.0:7778` | address to listen on |
 | `--permit-open HOST:PORT` | none | targets clients may reach with `-L` and `-W`; repeatable |
 | `--permit-listen HOST:PORT` | none | addresses clients may listen on with `-R`; repeatable |
+| `--permit-shell` | off | let clients run shells and commands as the user the server runs as; Linux and macOS only |
 | `-v, --verbose` | off | log every stream |
 
 The server runs until stopped and serves up to 256 sessions at once, at
@@ -103,6 +112,79 @@ holds its port, even on another address, since Windows would otherwise let
 
 Either side can run as a Windows service or a systemd unit; see [Running
 as a Windows service](SERVICE.md).
+
+## Shells
+
+```sh
+# On the server, as the user the shells are for:
+mjolnir tunnel-server --key server.key --allow <CLIENT_PUBLIC_KEY> --permit-shell
+
+# A login shell on a terminal.
+mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY>
+
+# A command. In a pipeline its output passes through unchanged.
+mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
+    'tar -C /srv -c data' | tar -x
+```
+
+`mjolnir shell <HOST:PORT> [COMMAND...]` takes `--key`, `--peer`, `-J`,
+`-n`, and `--cipher` as `tunnel` does, and:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-t, --tty` | on if stdin and stdout are terminals | run on a terminal |
+| `-T, --no-tty` | | run without one |
+
+Everything after `HOST:PORT` that is not an option is the command. Put `--`
+before a command that has options of its own. Its words are joined with
+spaces and given to the user's shell with `-c`, as ssh does, so quote what
+that shell should not split. Without a command, the user's shell starts
+as a login shell. It runs in the home directory with the server's
+environment, plus `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`, and `LC_*` from
+the client. The server takes no other variables.
+
+`mjolnir shell` exits with the command's status, or 128 plus the signal
+number if a signal ended it. It exits with 255 when mjolnir itself fails.
+
+On a terminal, every key goes to the program, Ctrl-C included. `~.` at the
+start of a line disconnects, for when the server no longer answers, and
+`~~` there types one `~`. The program sees the terminal's size and every
+change to it. Its stderr shares the terminal. Without a terminal, stderr
+arrives as stderr.
+
+A shell on a terminal ends when its program exits, even if something it
+left in the background still holds the terminal. A command without one
+ends once its output is closed too, as with ssh. When the client goes
+away, the server sends the program SIGHUP. A session does not survive
+that; run `tmux` or `screen` in the shell for one that does.
+
+Output moves as fast as the terminal and the link take it. On Linux the
+server keeps no more than 128 KiB of a terminal's output waiting in each
+connection's socket, so what is still on its way when you press Ctrl-C
+stays small. With a program flooding a 2 MB/s link with a 40 ms round trip,
+Ctrl-C took 0.3 s to show, and 2.3 to 3.1 s without that limit. A command
+without a terminal is not limited this way.
+
+The client runs on Windows too. The server's side needs Linux or macOS.
+
+## Jump hosts
+
+`-J KEY@HOST:PORT` on `tunnel` and `shell` reaches the server through
+another tunnel server. `KEY` is that server's public key. Each `-J` is one
+hop, in order, and the last hop connects to the address the command names,
+so names resolve there and not on the client.
+
+A jump host needs nothing but permission for the next address, for the same
+client key:
+
+```
+permitopen="inner.example:7778" AAAA...= laptop
+```
+
+The session with the server behind it runs end to end, sealed under that
+server's own keys. The jump host carries its connections as ordinary
+streams, and can neither read them nor pose as the server. With `-n K`,
+each of the K connections becomes a stream over the jump host.
 
 ## Permissions
 
@@ -119,24 +201,31 @@ reaches it.
 
 `--permit-open` and `--permit-listen` set the defaults for every key. A
 line in the `--authorized` file can carry its own options, as in SSH's
-`authorized_keys`, and a key with any `permitopen` or `permitlisten`
-option gets exactly those instead of the defaults:
+`authorized_keys`, and a key with any `permitopen`, `permitlisten`,
+or `shell` option gets exactly those instead of the defaults:
 
 ```
 # Can reach the database, nothing else, and cannot send files.
 permitopen="db.internal:5432" AAAA...= laptop
 # Can publish one port on the server's loopback, reach nothing, and send files.
 permitlisten="127.0.0.1:8080",transfer BBBB...= ci-runner
+# Can open shells, and so do whatever the server's user can.
+shell DDDD...= desktop
 # Gets the --permit-* defaults, and can send files.
 CCCC...= admin
 ```
 
 Options are comma-separated `name=value` pairs with no spaces outside double
-quotes; `transfer` stands alone. A line with options grants only what they
+quotes; `shell` and `transfer` stand alone. A line with options grants only what they
 name, so one authorized-keys file can serve both `mjolnir recv` and
 `mjolnir tunnel-server`: `recv` takes files only from lines without options
 and from lines that say `transfer`, and at startup names each key it leaves
-out for being tunnel-only. The tunnel server ignores `transfer`.
+out for being tunnel-only. The tunnel server ignores `transfer`, except
+that `--permit-shell` does not reach a key whose line says it.
+
+A shell is not confined by `permitopen` and `permitlisten`: the programs it
+runs can connect and listen wherever the server's user can. It can also
+read the server's private key and change its authorized-keys file.
 
 Which side may start streams follows from the forward's direction. For
 `-L`, the client asks and the server checks `permitopen`. For `-R`, the
@@ -203,6 +292,12 @@ ChaCha20-Poly1305(k, nonce = 0u32 | counter u64, postcard(msg))`), at most
 | 6 | `Incoming { listener, stream, from }` | S to C | listener `listener` accepted `from`; it travels as stream `stream` |
 | 7 | `Close { stream, message }` | both | stream `stream` failed to start |
 | 8 | `Error { message }` | both | the sender is ending the session |
+| 9 | `Shell { stream, conns, command, env, tty }` | C to S | run a program as stream `stream` over `conns` connections; `tty` is its terminal's size (`cols, rows, xpixel, ypixel`, each u16), if it gets one |
+| 10 | `Resize { stream, size }` | C to S | the terminal of shell `stream` has a new size |
+| 11 | `Exited { stream, status }` | S to C | the program of shell `stream` exited; its output may still be on the way |
+
+Tags 9 to 11 are newer than mjolnir 0.5, which ends a session that uses
+them as malformed.
 
 Noise message 1 can be replayed, so the server keeps a connection out of
 the session until its `Hello` decrypts, within the handshake deadline.
@@ -230,6 +325,25 @@ which lets the server tell a stream that is still to come from one that
 is over, and keeps an id, and so its keys and frame counters, from being
 used twice. A session that has used all 2^31 server ids takes no further
 `-R` connections; a new session starts the ids afresh.
+
+### Shells
+
+A `Shell` with a terminal takes one stream. One without takes two, `stream`
+and `stream + 1`: the first carries stdin and stdout, and the second, over
+one connection, stderr. The client's direction of the second ends at once.
+
+The server starts the program once all connections have arrived, and only
+then admits them. If it cannot, it sends `Close` for `stream`. When the
+program exits, the server sends `Exited`, and drops any input that still
+comes. The client then ends its input, and the shell is over when every
+stream has ended. The server ends a terminal's output when nothing holds
+the terminal, or, once the program has exited, when it has been silent for
+100 ms or has sent 1 MiB more. It writes the end of the client's input to a
+terminal as Ctrl-D. A `Resize` for a shell that has ended is ignored.
+
+A shell whose streams fail, or whose session ends, is hung up on: the
+server closes its terminal and sends SIGHUP and SIGCONT to the program's
+process group.
 
 ### Stream connections
 

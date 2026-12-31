@@ -121,6 +121,13 @@ KillSignal=SIGINT
 WantedBy=multi-user.target
 ```
 
+For a tunnel server that opens shells, run the unit as the user the
+shells are for: set `User=` in a system unit, or use a user unit and
+`loginctl enable-linger`. Hardening options apply to the shells too. Under
+`NoNewPrivileges=yes`, for example, `sudo` fails in them. Shells belong to
+the unit, so stopping or restarting it ends them and everything started
+in them.
+
 `KillSignal=SIGINT` makes `systemctl stop` act as Ctrl-C does, so a
 tunnel resets its streams' connections instead of closing them as if
 they had ended.

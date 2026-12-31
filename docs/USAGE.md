@@ -53,7 +53,8 @@ as `incoming/photos/...`.
 `mjolnir serve [--listen 127.0.0.1:7878] [--key PATH] [--no-open]` starts a
 local web UI; see [WEB.md](WEB.md).
 
-`mjolnir tunnel` and `mjolnir tunnel-server` forward TCP ports; see
+`mjolnir tunnel` and `mjolnir tunnel-server` forward TCP ports, and
+`mjolnir shell` opens a shell on a tunnel server; see
 [Tunnels](TUNNEL.md).
 
 `mjolnir update [--check]` updates the binary from the latest GitHub

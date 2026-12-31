@@ -5,8 +5,8 @@ file into chunks, encrypts every chunk with an AEAD, and sends them over
 several TCP connections at once. Both hosts authenticate with pinned key
 pairs, and an interrupted transfer resumes where it stopped.
 
-It also forwards TCP ports, like `ssh -L` and `ssh -R`, over the same
-authenticated sessions.
+It also forwards TCP ports, like `ssh -L` and `ssh -R`, and opens shells,
+over the same authenticated sessions.
 
 ## Install
 
@@ -79,6 +79,28 @@ one succeeds. `-n N` stripes each stream across N connections, and `-W
 HOST:PORT` works as an ssh `ProxyCommand`. Permissions and limits are in
 [docs/TUNNEL.md](docs/TUNNEL.md).
 
+## Shells
+
+A tunnel server on Linux or macOS also runs shells for the clients it
+allows them, with no sshd involved:
+
+```sh
+mjolnir tunnel-server --key server.key --allow <CLIENT_PUBLIC_KEY> --permit-shell
+```
+
+```sh
+# A login shell, or a command. Full-screen programs work as over ssh.
+mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY>
+mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> htop
+
+# The same, through a server that can reach it.
+mjolnir shell inner.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
+    -J <RELAY_PUBLIC_KEY>@relay.example:7778
+```
+
+The shell runs as the user that runs the server. See
+[docs/TUNNEL.md](docs/TUNNEL.md#shells).
+
 ## Running as a service
 
 On Windows, `mjolnir service` installs, starts, stops, and removes a
@@ -109,7 +131,8 @@ into a folder other users can write to. Details are in
 
 ## Limits
 
-- No relay or NAT traversal: the sender must reach the receiver directly.
+- No relay or NAT traversal for transfers: the sender must reach the
+  receiver directly.
 - A receiver takes one transfer at a time.
 - Only regular files and directories are sent. Symbolic links are followed.
 - Private keys are stored unencrypted, protected by file permissions.

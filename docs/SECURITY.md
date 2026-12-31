@@ -23,6 +23,13 @@ file, and chunk index, so a chunk cannot be altered, replayed into another
 session, or moved to another offset. The manifest and every control message
 are encrypted and authenticated too.
 
+A tunnel client whose key may open shells can do anything on the server
+that the user running it can, including changing the server's own key and
+authorized-keys file. No key may by default. The server runs programs as
+its own user and never switches to another, asks for no password, and
+writes no login records, so run it as the user you want shells for rather
+than as root. See [Permissions](TUNNEL.md#permissions).
+
 A rejected handshake leaves no files behind, and the receiver keeps
 listening, so a stranger who reaches the port cannot stop it. An authorized
 sender is trusted with the output directory: it chooses file names and
