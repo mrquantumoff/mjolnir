@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -11,6 +11,10 @@ use tokio::task::JoinHandle;
 
 use super::OutputClosed;
 use crate::tunnel::WindowSize;
+
+pub fn stdin_is_terminal() -> bool {
+    io::stdin().is_terminal()
+}
 
 /// The terminal on stdin, passing every key through, until dropped.
 pub struct RawMode {

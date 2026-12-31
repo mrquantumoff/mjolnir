@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::tunnel::env_allowed;
-pub use sys::{RawMode, errors, input, output, sizes, terminated};
+pub use sys::{RawMode, errors, input, output, sizes, stdin_is_terminal, terminated};
 
 /// Whatever read this process's output is gone, as in `mjolnir shell ... |
 /// head`.
@@ -52,8 +52,11 @@ pub fn complain(message: String) {
     let _ = done.recv_timeout(Duration::from_secs(1));
 }
 
-pub fn stdin_is_terminal() -> bool {
-    io::stdin().is_terminal()
+/// Whether stdin only looks like a terminal. Git Bash and MSYS2 windows may
+/// give a Windows program a pipe in a terminal's place, which has no raw
+/// mode.
+pub fn stdin_is_stand_in() -> bool {
+    io::stdin().is_terminal() && !stdin_is_terminal()
 }
 
 /// The variables that describe this terminal and locale. Without a

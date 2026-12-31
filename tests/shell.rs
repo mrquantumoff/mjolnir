@@ -276,7 +276,7 @@ async fn a_terminal_carries_a_flood_of_output() {
     for conns in [1, 4] {
         let run = start(
             cfg(&server, &key, conns),
-            request("stty -opost; seq 1 2000000", true),
+            request("stty -opost; seq -f %.0f 1 2000000", true),
         )
         .await;
         let (out, _, status) = run.finish().await;

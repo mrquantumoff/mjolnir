@@ -1,9 +1,11 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use anyhow::{Context as _, Result};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::watch;
 use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::Globalization::CP_UTF8;
@@ -28,6 +30,10 @@ fn stdin() -> HANDLE {
 
 fn stdout() -> HANDLE {
     io::stdout().as_raw_handle()
+}
+
+pub fn stdin_is_terminal() -> bool {
+    mode(stdin()).is_ok()
 }
 
 /// The console, passing every key through as a terminal would and drawing
@@ -92,9 +98,33 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// Stdin, or on a raw console the keys typed, as UTF-8. The standard
-/// library's stdin would take Ctrl-Z there as the end of the input.
+/// Stdin, or with `raw` the keys typed, as UTF-8.
 pub fn input(raw: bool) -> impl AsyncRead + Unpin + Send + 'static {
+    Input { raw, from: None }
+}
+
+/// Reads nothing until it is polled. A console read keeps the mode it
+/// started in, so one from before raw mode would hold and echo a whole line.
+struct Input {
+    raw: bool,
+    from: Option<DuplexStream>,
+}
+
+impl AsyncRead for Input {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let raw = self.raw;
+        let from = self.from.get_or_insert_with(|| start_reading(raw));
+        Pin::new(from).poll_read(cx, buf)
+    }
+}
+
+/// The standard library's stdin would take Ctrl-Z on a raw console as the
+/// end of the input.
+fn start_reading(raw: bool) -> DuplexStream {
     let (mut keys, input) = tokio::io::duplex(64 << 10);
     let runtime = tokio::runtime::Handle::current();
     if !raw {

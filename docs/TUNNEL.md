@@ -210,8 +210,9 @@ Output moves as fast as the terminal and the link take it. On Linux the
 server keeps no more than 128 KiB of a terminal's output waiting in each
 connection's socket, so what is still on its way when you press Ctrl-C
 stays small. With a program flooding a 2 MB/s link with a 40 ms round trip,
-Ctrl-C took 0.3 s to show, and 2.3 to 3.1 s without that limit. A command
-without a terminal is not limited this way.
+Ctrl-C took 0.3 s to show, and 2.3 to 3.1 s without that limit. Through a
+jump host more is on its way: Ctrl-C took 0.4 to 0.8 s there, and 3 to 5 s
+with `--connections 4`, so leave that at 1 for a terminal behind `-J`.
 
 The client runs on Windows too. The server's side needs Linux or macOS.
 
@@ -219,8 +220,9 @@ The client runs on Windows too. The server's side needs Linux or macOS.
 
 `-J KEY@HOST:PORT` on `tunnel` and `shell` reaches the server through
 another tunnel server. `KEY` is that server's public key, which `shell`
-also finds in `known_hosts`. Each `-J` is one hop, in order, and the last hop connects to the address the command names,
-so names resolve there and not on the client.
+also finds in `known_hosts`. Each `-J` is one hop, in order, and the last hop
+connects to the address the command names, so names resolve there and not on
+the client.
 
 A jump host needs nothing but permission for the next address, for the same
 client key:
@@ -231,8 +233,8 @@ permitopen="inner.example:7778" AAAA...= laptop
 
 The session with the server behind it runs end to end, sealed under that
 server's own keys. The jump host carries its connections as ordinary
-streams, and can neither read them nor pose as the server. With `-n K`,
-each of the K connections becomes a stream over the jump host.
+streams, and can neither read them nor pose as the server. With K
+connections per stream, each of them becomes a stream over the jump host.
 
 ## Permissions
 
@@ -249,8 +251,8 @@ reaches it.
 
 `--permit-open` and `--permit-listen` set the defaults for every key. A
 line in the `--authorized` file can carry its own options, as in SSH's
-`authorized_keys`, and a key with any `permitopen`, `permitlisten`,
-or `shell` option gets exactly those instead of the defaults:
+`authorized_keys`, and a key with any `permitopen`, `permitlisten`, or
+`shell` option gets exactly those instead of the defaults:
 
 ```
 # Can reach the database, nothing else, and cannot send files.

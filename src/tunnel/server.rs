@@ -969,7 +969,10 @@ impl Session {
         what: &str,
     ) -> Option<Vec<TcpStream>> {
         match timeout(GATHER_WAIT, ready).await {
-            Ok(Ok(sockets)) => Some(sockets),
+            Ok(Ok(sockets)) => {
+                sockets.iter().for_each(hold_back_unsent);
+                Some(sockets)
+            }
             // The client sent `Close`, or the session ended.
             Ok(Err(_)) => None,
             Err(_) => {
@@ -1047,10 +1050,6 @@ impl Session {
                 Some(sockets) => error_sockets = sockets,
                 None => return,
             }
-        }
-        let tty = request.tty.is_some();
-        if tty {
-            sockets.iter().for_each(hold_back_unsent);
         }
         // The user database may be slow, and so may a fork.
         let started = tokio::task::spawn_blocking(move || host::spawn(&request)).await;
@@ -1239,18 +1238,19 @@ impl Drop for Terminal<'_> {
     }
 }
 
-/// Limits how much of a terminal's output the kernel takes before it can
-/// send it. By default it takes megabytes, and on a slow link all of them
-/// would still show after Ctrl-C. What is sent and unacknowledged is not
-/// limited, so throughput is not either.
+/// Limits how much of a stream the kernel takes before it can send it. By
+/// default it takes megabytes, and on a slow link all of them would still
+/// show after Ctrl-C. That goes for every stream, since any of them may
+/// carry a terminal to a client that uses this server as a jump host. What
+/// is sent and unacknowledged is not limited, so throughput is not either.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn hold_back_unsent(socket: &TcpStream) {
-    const TTY_UNSENT: u32 = 128 << 10;
+    const UNSENT: u32 = 128 << 10;
     // Without it, only Ctrl-C is slower.
-    let _ = socket2::SockRef::from(socket).set_tcp_notsent_lowat(TTY_UNSENT);
+    let _ = socket2::SockRef::from(socket).set_tcp_notsent_lowat(UNSENT);
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn hold_back_unsent(_: &TcpStream) {}
 
 /// Binds a `-R` listener on `bind`, trying each address it resolves to.

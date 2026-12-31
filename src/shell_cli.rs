@@ -394,7 +394,13 @@ async fn shell(client: TunnelClient, args: &ShellArgs, user: Option<String>) -> 
         words => Some(words.join(" ")),
     };
     let on_terminal = terminal::stdin_is_terminal() && !args.no_stdin;
-    let tty = match args.wants_tty() {
+    let wish = args.wants_tty();
+    let wanted = wish == TtyWish::Yes || wish == TtyWish::Auto && command.is_none();
+    ensure!(
+        !wanted || args.no_stdin || !terminal::stdin_is_stand_in(),
+        "this window is not a Windows console; run `winpty mjolnir ...`, or pass -T for no terminal"
+    );
+    let tty = match wish {
         TtyWish::No => false,
         TtyWish::Auto => command.is_none() && on_terminal,
         TtyWish::Yes if !on_terminal => {
