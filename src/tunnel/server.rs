@@ -16,6 +16,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::conn::Conn;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, HELLO_LEN, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, pump_tcp};
 use super::spec::{HostPort, Permits, Policy};
@@ -896,6 +897,7 @@ impl Session {
             );
         }
         let crypto = StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);
+        let sockets = sockets.into_iter().map(Conn::from).collect();
         match pump_tcp(local, guard, sockets, crypto, self.budget.clone()).await {
             Ok(t) if self.verbose => eprintln!(
                 "mjolnir: stream {stream} ({what}) closed, {} to the client, {} from it",

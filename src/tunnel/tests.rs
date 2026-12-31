@@ -84,6 +84,7 @@ fn cfg(s: &Srv, conns: u32, local: &[String]) -> ClientConfig {
         addr: s.addr.to_string(),
         key: s.client.clone(),
         peer: s.pubkey,
+        jumps: vec![],
         cipher: Cipher::Aes256Gcm,
         conns,
         local: local.iter().map(|x| x.parse().unwrap()).collect(),
@@ -421,7 +422,13 @@ async fn a_clean_control_close_lets_running_streams_finish() {
     let (mut app, pump_end) = tokio::io::duplex(1 << 16);
     let (r, w) = tokio::io::split(pump_end);
     let crypto = StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 1, true);
-    let pumping = tokio::spawn(pump(r, w, vec![conn], crypto, Budget::new(BUFFER_BUDGET)));
+    let pumping = tokio::spawn(pump(
+        r,
+        w,
+        vec![conn.into()],
+        crypto,
+        Budget::new(BUFFER_BUDGET),
+    ));
     app.write_all(b"before").await.unwrap();
     let mut buf = [0u8; 6];
     app.read_exact(&mut buf).await.unwrap();

@@ -15,7 +15,7 @@ use mjolnir::keys::AuthorizedKey;
 use mjolnir::printable::escape;
 #[cfg(windows)]
 use mjolnir::service::{self, ServiceName};
-use mjolnir::tunnel::{self, Backoff, ForwardSpec, HostPort, Pattern, Permits, Policy};
+use mjolnir::tunnel::{self, Backoff, ForwardSpec, HostPort, Jump, Pattern, Permits, Policy};
 use mjolnir::{
     Cipher, Phase, PhaseTimes, PrivateKey, Progress, PublicKey, Receiver, RecvConfig, RecvReport,
     SendConfig, load_authorized_entries, parse_size, shutdown, transfer_keys, web,
@@ -125,6 +125,10 @@ enum Cmd {
         /// The tunnel server's public key.
         #[arg(long)]
         peer: PublicKey,
+        /// Reach the server through another tunnel server, which must permit
+        /// this key to open it (repeatable, first hop first).
+        #[arg(short = 'J', long = "jump", value_name = "KEY@HOST:PORT")]
+        jumps: Vec<Jump>,
         /// Listen here and connect from the server: [BIND:]PORT:HOST:HOSTPORT
         /// (repeatable).
         #[arg(short = 'L', long = "local", value_name = "SPEC")]
@@ -397,6 +401,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             addr,
             key,
             peer,
+            jumps,
             local,
             remote,
             stdio,
@@ -412,6 +417,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 addr,
                 key: PrivateKey::load(&key)?,
                 peer,
+                jumps,
                 cipher,
                 conns: connections,
                 local,

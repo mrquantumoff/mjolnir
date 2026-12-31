@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use mjolnir::keys::{AuthorizedKey, KeyOption};
 use mjolnir::tunnel::{
-    Backoff, ClientConfig, ForwardSpec, Permits, Policy, ServerConfig, TunnelClient, TunnelServer,
+    Backoff, ClientConfig, ForwardSpec, Jump, Permits, Policy, ServerConfig, TunnelClient,
+    TunnelServer,
 };
 use mjolnir::{Cipher, PrivateKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -91,6 +92,7 @@ fn client_cfg(setup: &Setup, conns: u32, local: &[String], remote: &[String]) ->
         addr: setup.server.to_string(),
         key: setup.client_key.clone(),
         peer: setup.server_key,
+        jumps: vec![],
         cipher: Cipher::Aes256Gcm,
         conns,
         local: local.iter().map(|s| s.parse().unwrap()).collect(),
@@ -471,6 +473,7 @@ async fn stopping_the_server_resets_its_streams() {
         addr: server.local_addr().to_string(),
         key: client_key,
         peer: server.public_key(),
+        jumps: vec![],
         cipher: Cipher::ChaCha20Poly1305,
         conns: 2,
         local: vec![],
@@ -709,6 +712,7 @@ async fn a_reconnecting_client_forwards_again_after_the_server_restarts() {
         addr: server.addr.to_string(),
         key: client_key,
         peer: server_key.public_key(),
+        jumps: vec![],
         cipher: Cipher::Aes256Gcm,
         conns: 2,
         local: vec![format!("127.0.0.1:0:{target}").parse().unwrap()],
@@ -767,6 +771,7 @@ async fn a_reconnecting_client_stops_at_once_while_it_waits() {
         addr: server.addr.to_string(),
         key: client_key,
         peer: server_key.public_key(),
+        jumps: vec![],
         cipher: Cipher::Aes256Gcm,
         conns: 1,
         local: vec!["127.0.0.1:0:127.0.0.1:1".parse().unwrap()],
@@ -846,4 +851,63 @@ fn reconnect_and_stdio_do_not_go_together() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+fn jump(setup: &Setup) -> Jump {
+    format!("{}@{}", setup.server_key, setup.server)
+        .parse()
+        .unwrap()
+}
+
+/// Client -> relay -> middle -> server -> echo, each hop allowed to open
+/// only the next one, with single and striped streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jumps_carry_a_session_through_other_servers() {
+    let echo = echo_server().await;
+    let mut inner = server(permits(&[&echo.to_string()], &[]), plain).await;
+    let entry = || {
+        let key = inner.client_key.public_key();
+        move |_: &PrivateKey| {
+            vec![AuthorizedKey {
+                key,
+                options: vec![],
+            }]
+        }
+    };
+    let middle = server(permits(&[&inner.server.to_string()], &[]), entry()).await;
+    let relay = server(permits(&[&middle.server.to_string()], &[]), entry()).await;
+    for conns in [1, 4] {
+        let spec = format!("127.0.0.1:0:{echo}");
+        let mut cfg = client_cfg(&inner, conns, &[spec], &[]);
+        cfg.jumps = vec![jump(&relay), jump(&middle)];
+        let client = TunnelClient::connect(cfg).await.unwrap();
+        let local = client.local_addrs()[0];
+        let run = tokio::spawn(client.run());
+        let data = pattern(12 << 20, conns);
+        let got = timeout(LIMIT, round_trip(local, &data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got == data, "{conns} connections: echo differs");
+        run.abort();
+    }
+
+    // The relay may open the middle server and nothing else.
+    let mut cfg = client_cfg(&inner, 1, &[], &[]);
+    cfg.jumps = vec![jump(&relay)];
+    let err = timeout(LIMIT, TunnelClient::connect(cfg)).await.unwrap();
+    let err = format!("{:#}", err.err().expect("the relay must refuse"));
+    assert!(err.contains("through the jump host"), "{err}");
+
+    // A jump host is pinned like any server.
+    inner.server_key = PrivateKey::generate().public_key();
+    let mut cfg = client_cfg(&middle, 1, &[], &[]);
+    cfg.key = inner.client_key.clone();
+    cfg.jumps = vec![Jump {
+        peer: inner.server_key,
+        ..jump(&relay)
+    }];
+    let err = timeout(LIMIT, TunnelClient::connect(cfg)).await.unwrap();
+    let err = format!("{:#}", err.err().expect("a wrong key must be refused"));
+    assert!(err.contains("jump host"), "{err}");
 }

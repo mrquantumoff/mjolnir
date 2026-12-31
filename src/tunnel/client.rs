@@ -5,18 +5,19 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use super::conn::Conn;
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_tcp};
 use super::spec::{ForwardSpec, HostPort};
@@ -36,6 +37,9 @@ pub struct ClientConfig {
     pub key: PrivateKey,
     /// The server's pinned public key.
     pub peer: PublicKey,
+    /// Tunnel servers to go through, first one first; empty connects to
+    /// `addr` directly. Each must let `key` open the address after it.
+    pub jumps: Vec<Jump>,
     pub cipher: Cipher,
     /// Connections per stream: 1 forwards like ssh, more stripe each stream.
     pub conns: u32,
@@ -45,6 +49,30 @@ pub struct ClientConfig {
     pub remote: Vec<ForwardSpec>,
     /// Log every stream, not only failures.
     pub verbose: bool,
+}
+
+/// A tunnel server on the way to another one. It carries that session's
+/// connections as streams of its own, already sealed end to end, so it
+/// sees neither the traffic nor a way to pose as the server behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Jump {
+    pub addr: HostPort,
+    /// Its pinned public key.
+    pub peer: PublicKey,
+}
+
+/// `PUBLIC_KEY@HOST:PORT`.
+impl FromStr for Jump {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let (peer, addr) = s
+            .split_once('@')
+            .with_context(|| format!("{s:?} is not PUBLIC_KEY@HOST:PORT"))?;
+        Ok(Jump {
+            addr: addr.parse()?,
+            peer: peer.parse()?,
+        })
+    }
 }
 
 /// How long a stream connection waits for the server to admit it: the
@@ -121,7 +149,7 @@ impl Waits {
 /// server.
 struct Session {
     shared: Arc<Shared>,
-    rx: CtrlRx<BufReader<OwnedReadHalf>>,
+    rx: CtrlRx<BufReader<Box<dyn AsyncRead + Unpin + Send>>>,
     writer: tokio::task::JoinHandle<Result<()>>,
     /// `-R` targets by listener id.
     remote: HashMap<u32, HostPort>,
@@ -141,8 +169,27 @@ struct LocalForwards {
     acceptors: JoinSet<()>,
 }
 
+/// How this client reaches the server, for the control connection and every
+/// stream connection alike.
+enum Dialer {
+    Direct(Vec<SocketAddr>),
+    Via(Hop),
+}
+
+/// A session with a jump host, which ends when this is dropped.
+struct Hop {
+    shared: Arc<Shared>,
+    /// The next server, as the jump host reaches it.
+    target: HostPort,
+    _alive: oneshot::Sender<()>,
+}
+
+/// Bytes of a connection through a jump host held in this process between
+/// its two layers.
+const HOP_PIPE: usize = 256 << 10;
+
 struct Shared {
-    addrs: Vec<SocketAddr>,
+    dialer: Dialer,
     keys: SessionKeys,
     route: [u8; 16],
     cipher: Cipher,
@@ -330,22 +377,73 @@ impl LocalForwards {
 }
 
 impl Session {
-    /// Connects, authenticates, and asks the server for every `-R`
-    /// listener. Fails if any of them cannot be set up.
+    /// Connects through every jump host in turn, authenticates, and asks
+    /// the server for every `-R` listener. Fails if any of them cannot be
+    /// set up.
     async fn establish(cfg: &ClientConfig) -> Result<Self> {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&cfg.addr)
-            .await
-            .with_context(|| format!("resolving {}", cfg.addr))?
-            .collect();
-        ensure!(!addrs.is_empty(), "{} resolved to no addresses", cfg.addr);
-        let mut stream = connect_any(&addrs).await?;
+        let mut dialer = match cfg.jumps.first() {
+            Some(first) => Dialer::resolve(&first.addr.to_string()).await?,
+            None => Dialer::resolve(&cfg.addr).await?,
+        };
+        for (i, jump) in cfg.jumps.iter().enumerate() {
+            // One connection per stream: a striped session behind it opens
+            // several streams, and each gets a connection of its own.
+            let hop = ClientConfig {
+                addr: jump.addr.to_string(),
+                peer: jump.peer,
+                conns: 1,
+                jumps: Vec::new(),
+                local: Vec::new(),
+                remote: Vec::new(),
+                ..cfg.clone()
+            };
+            let session = Session::open(&hop, dialer)
+                .await
+                .with_context(|| format!("jump host {}", jump.addr))?;
+            let target = match cfg.jumps.get(i + 1) {
+                Some(next) => next.addr.clone(),
+                None => cfg.addr.parse()?,
+            };
+            dialer = Dialer::Via(session.into_hop(&jump.addr, target));
+        }
+        Session::open(cfg, dialer).await
+    }
+
+    /// Serves this session on a task of its own until the hop is dropped.
+    fn into_hop(self, addr: &HostPort, target: HostPort) -> Hop {
+        let shared = self.shared.clone();
+        let (alive, dropped) = oneshot::channel();
+        let addr = addr.clone();
+        tokio::spawn(async move {
+            let (_, mut no_forwards) = mpsc::channel(1);
+            let until_dropped = async {
+                let _ = dropped.await;
+                Ok(())
+            };
+            if let Err(e) = self.run_with(&mut no_forwards, until_dropped).await {
+                eprintln!("mjolnir: jump host {addr}: {e:#}");
+            }
+        });
+        Hop {
+            shared,
+            target,
+            _alive: alive,
+        }
+    }
+
+    /// Opens one session over `dialer`, whatever `cfg.jumps` says.
+    async fn open(cfg: &ClientConfig, dialer: Dialer) -> Result<Self> {
+        let Conn {
+            r: mut reader,
+            w: mut writer,
+        } = dialer.dial().await?;
         let handshake = async {
-            stream
+            writer
                 .write_all(&ConnKind::TunnelControl.preamble())
                 .await?;
             let (hs, msg1) = Initiator::start(&cfg.key, &cfg.peer, PROLOGUE)?;
-            proto::write_noise(&mut stream, &msg1).await?;
-            let msg2 = proto::read_noise(&mut stream, NOISE_MSG_MAX)
+            proto::write_noise(&mut writer, &msg1).await?;
+            let msg2 = proto::read_noise(&mut reader, NOISE_MSG_MAX)
                 .await
                 .map_err(|_| anyhow!(REJECTED.replace("receiver", "server")))?;
             hs.finish(&msg2)
@@ -353,8 +451,7 @@ impl Session {
         let keys = timeout(HANDSHAKE_DEADLINE, handshake)
             .await
             .map_err(|_| anyhow!("the server did not answer the handshake"))??;
-        let (r, w) = stream.into_split();
-        let (mut tx, mut rx) = proto::control(BufReader::new(r), w, &keys, true);
+        let (mut tx, mut rx) = proto::control(BufReader::new(reader), writer, &keys, true);
         tx.send(&TunnelMsg::Hello { cipher: cfg.cipher }).await?;
         match timeout(HANDSHAKE_DEADLINE, rx.recv()).await {
             Ok(Ok(Some(TunnelMsg::Welcome { max_conns }))) => ensure!(
@@ -409,7 +506,7 @@ impl Session {
         let writer = tokio::spawn(write_control(tx, ctrl_rx));
         Ok(Session {
             shared: Arc::new(Shared {
-                addrs,
+                dialer,
                 route: proto::route(&keys),
                 keys,
                 cipher: cfg.cipher,
@@ -512,7 +609,7 @@ impl Session {
 }
 
 async fn write_control(
-    mut tx: CtrlTx<OwnedWriteHalf>,
+    mut tx: CtrlTx<impl AsyncWrite + Unpin>,
     mut rx: mpsc::Receiver<TunnelMsg>,
 ) -> Result<()> {
     while let Some(msg) = rx.recv().await {
@@ -583,13 +680,48 @@ fn close_stdout() {
     unsafe { CloseHandle(std::io::stdout().as_raw_handle()) };
 }
 
+impl Dialer {
+    async fn resolve(addr: &str) -> Result<Self> {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+            .await
+            .with_context(|| format!("resolving {addr}"))?
+            .collect();
+        ensure!(!addrs.is_empty(), "{addr} resolved to no addresses");
+        Ok(Dialer::Direct(addrs))
+    }
+
+    async fn dial(&self) -> Result<Conn> {
+        match self {
+            Dialer::Direct(addrs) => connect_any(addrs).await.map(Conn::from),
+            Dialer::Via(hop) => hop.dial().await,
+        }
+    }
+}
+
+impl Hop {
+    /// Opens a stream to the next server and hands over its near end.
+    /// Boxed, since that server's own streams may come through here.
+    fn dial(&self) -> Pin<Box<dyn Future<Output = Result<Conn>> + Send + '_>> {
+        Box::pin(async move {
+            let (_, crypto, conns) = self
+                .shared
+                .open(&self.target)
+                .await
+                .with_context(|| format!("reaching {} through the jump host", self.target))?;
+            let (near, far) = tokio::io::duplex(HOP_PIPE);
+            let (r, w) = tokio::io::split(far);
+            // Ends with either end of the pipe. A failure drops the far end,
+            // which the session behind it sees as its connection closing.
+            tokio::spawn(pump(r, w, conns, crypto, self.shared.budget.clone()));
+            Ok(near.into())
+        })
+    }
+}
+
 impl Shared {
     /// Opens a `-L` stream to `target`: queues its `Open`, then opens its
     /// connections and waits for the server to admit them.
-    async fn open(
-        self: &Arc<Self>,
-        target: &HostPort,
-    ) -> Result<(u32, StreamCrypto, Vec<TcpStream>)> {
+    async fn open(self: &Arc<Self>, target: &HostPort) -> Result<(u32, StreamCrypto, Vec<Conn>)> {
         let id = {
             let mut next = self.next_stream.lock().await;
             ensure!(*next < SERVER_STREAM - 1, "stream ids exhausted");
@@ -614,16 +746,16 @@ impl Shared {
     }
 
     /// Opens all of a stream's connections at once. Fails if any fails.
-    async fn open_conns(self: &Arc<Self>, stream: u32) -> Result<Vec<TcpStream>> {
+    async fn open_conns(self: &Arc<Self>, stream: u32) -> Result<Vec<Conn>> {
         let mut set = JoinSet::new();
         for conn in 0..self.conns {
             let shared = self.clone();
             set.spawn(async move {
-                let s = open_conn(&shared.addrs, &shared.keys, &shared.route, stream, conn).await;
+                let s = open_conn(&shared.dialer, &shared.keys, &shared.route, stream, conn).await;
                 (conn, s)
             });
         }
-        let mut conns: Vec<Option<TcpStream>> = (0..self.conns).map(|_| None).collect();
+        let mut conns: Vec<Option<Conn>> = (0..self.conns).map(|_| None).collect();
         while let Some(joined) = set.join_next().await {
             let (i, s) = joined.map_err(|e| anyhow!("connection task failed: {e}"))?;
             conns[i as usize] = Some(s?);
@@ -657,25 +789,25 @@ impl Shared {
 
 /// Connects one stream connection and waits for the server to admit it.
 async fn open_conn(
-    addrs: &[SocketAddr],
+    dialer: &Dialer,
     keys: &SessionKeys,
     route: &[u8; 16],
     stream: u32,
     conn: u32,
-) -> Result<TcpStream> {
-    let mut s = connect_any(addrs).await?;
+) -> Result<Conn> {
+    let mut s = dialer.dial().await?;
     let hello = async {
-        s.write_all(&ConnKind::TunnelData.preamble()).await?;
+        s.w.write_all(&ConnKind::TunnelData.preamble()).await?;
         let mut challenge = [0u8; CHALLENGE_LEN];
-        s.read_exact(&mut challenge).await?;
-        s.write_all(&proto::encode_hello(keys, route, &challenge, stream, conn))
+        s.r.read_exact(&mut challenge).await?;
+        s.w.write_all(&proto::encode_hello(keys, route, &challenge, stream, conn))
             .await?;
         anyhow::Ok(())
     };
     timeout(HANDSHAKE_DEADLINE, hello)
         .await
         .map_err(|_| anyhow!("the server did not answer a stream connection"))??;
-    let verdict = timeout(ADMIT_WAIT, s.read_u8())
+    let verdict = timeout(ADMIT_WAIT, s.r.read_u8())
         .await
         .map_err(|_| anyhow!("the server did not admit the stream in time"))?;
     match verdict {

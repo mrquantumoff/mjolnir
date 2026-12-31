@@ -30,10 +30,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
+use super::conn::Conn;
 use super::proto::{
     Dir, FRAME_HEADER_LEN, FRAME_MAX, FrameHeader, FrameKind, frame_aad, stream_key,
 };
@@ -105,7 +105,7 @@ pub struct Traffic {
 pub(crate) async fn pump_tcp(
     local: TcpStream,
     mut guard: ResetGuard,
-    conns: Vec<TcpStream>,
+    conns: Vec<Conn>,
     crypto: StreamCrypto,
     budget: Budget,
 ) -> Result<Traffic> {
@@ -213,7 +213,7 @@ struct Outgoing {
 pub(crate) async fn pump<R, W>(
     local_r: R,
     local_w: W,
-    conns: Vec<TcpStream>,
+    conns: Vec<Conn>,
     crypto: StreamCrypto,
     budget: Budget,
 ) -> Result<Traffic>
@@ -239,8 +239,7 @@ where
         .zip(crypto.recv)
         .enumerate()
     {
-        let _ = conn.set_nodelay(true);
-        let (r, w) = conn.into_split();
+        let Conn { r, w } = conn;
         tasks.spawn(write_conn(w, rx.clone(), send, sid, delivered_rx.clone()));
         tasks.spawn(read_conn(i, r, reorder.clone(), recv, sid));
     }
@@ -301,7 +300,7 @@ async fn read_local<R: AsyncRead + Unpin>(
 }
 
 async fn write_conn(
-    mut w: OwnedWriteHalf,
+    mut w: impl AsyncWrite + Unpin,
     queue: Arc<tokio::sync::Mutex<mpsc::Receiver<Outgoing>>>,
     key: FrameKey,
     sid: [u8; 16],
@@ -336,7 +335,7 @@ async fn write_conn(
 
 async fn read_conn(
     conn: usize,
-    r: OwnedReadHalf,
+    r: impl AsyncRead + Unpin,
     reorder: Arc<Reorder>,
     key: FrameKey,
     sid: [u8; 16],
@@ -823,6 +822,10 @@ mod tests {
         (a, b)
     }
 
+    fn conns(sockets: Vec<TcpStream>) -> Vec<Conn> {
+        sockets.into_iter().map(Conn::from).collect()
+    }
+
     fn budget() -> Budget {
         Budget::new(BUFFER_BUDGET)
     }
@@ -838,8 +841,8 @@ mod tests {
             let crypto_b = StreamCrypto::new(&keys, Cipher::Aes256Gcm, 9, k, false);
             let (ra, wa) = tokio::io::split(pump_a);
             let (rb, wb) = tokio::io::split(pump_b);
-            let side_a = tokio::spawn(pump(ra, wa, a, crypto_a, budget()));
-            let side_b = tokio::spawn(pump(rb, wb, b, crypto_b, budget()));
+            let side_a = tokio::spawn(pump(ra, wa, conns(a), crypto_a, budget()));
+            let side_b = tokio::spawn(pump(rb, wb, conns(b), crypto_b, budget()));
             let up: Vec<u8> = (0..(5 << 20) + 17)
                 .map(|i: u32| (i * 7 % 251) as u8)
                 .collect();
@@ -879,7 +882,7 @@ mod tests {
         let side = tokio::spawn(pump(
             r,
             w,
-            a,
+            conns(a),
             StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 2, true),
             budget(),
         ));
@@ -906,14 +909,14 @@ mod tests {
         let side_a = tokio::spawn(pump(
             ra,
             wa,
-            a,
+            conns(a),
             StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 2, true),
             budget(),
         ));
         let side_b = tokio::spawn(pump(
             rb,
             wb,
-            b,
+            conns(b),
             StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 2, false),
             budget(),
         ));
@@ -992,7 +995,7 @@ mod tests {
         let (ours, mut theirs) = socket_pairs(1).await;
         let guard = ResetGuard::new(&local);
         let crypto = StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 1, true);
-        let pumping = tokio::spawn(pump_tcp(local, guard, ours, crypto, budget()));
+        let pumping = tokio::spawn(pump_tcp(local, guard, conns(ours), crypto, budget()));
         let peer = StreamCrypto::new(&keys, Cipher::Aes256Gcm, 1, 1, false);
         let sending = tokio::spawn(async move {
             for k in 0..16 {
