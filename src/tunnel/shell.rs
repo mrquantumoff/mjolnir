@@ -39,6 +39,8 @@ impl Default for WindowSize {
 /// What a client asks a server to run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellRequest {
+    /// Refused unless it is the user the server runs as.
+    pub user: Option<String>,
     /// Run by the user's shell with `-c`; `None` starts a login shell.
     pub command: Option<String>,
     /// Environment for it. The server takes only the names

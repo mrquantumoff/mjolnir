@@ -15,11 +15,28 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::tunnel::env_allowed;
-pub use sys::{RawMode, input, output, sizes, terminated};
+pub use sys::{RawMode, errors, input, output, sizes, terminated};
 
-/// Whether someone sits at both stdin and stdout.
-pub fn is_terminal() -> bool {
-    stdin_is_terminal() && io::stdout().is_terminal()
+/// Whatever read this process's output is gone, as in `mjolnir shell ... |
+/// head`.
+#[derive(Debug)]
+pub struct OutputClosed;
+
+impl std::fmt::Display for OutputClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing reads the output any more")
+    }
+}
+
+impl std::error::Error for OutputClosed {}
+
+impl OutputClosed {
+    pub fn caused(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            let inner = cause.downcast_ref::<io::Error>().and_then(|e| e.get_ref());
+            inner.is_some_and(|inner| inner.is::<OutputClosed>())
+        })
+    }
 }
 
 pub fn stdin_is_terminal() -> bool {
@@ -45,6 +62,8 @@ pub fn environment(tty: bool) -> Vec<(String, String)> {
 /// a shell whose server no longer answers. `~~` there gives one `~`.
 pub struct Escape<R> {
     input: R,
+    /// `~`, or another character in its place, or nothing.
+    escape: Option<u8>,
     state: EscapeState,
     /// Input that has passed, from `sent` on not handed out yet.
     passed: Vec<u8>,
@@ -63,12 +82,12 @@ enum EscapeState {
 
 impl EscapeState {
     /// Takes one byte, adding what passes to `out`.
-    fn step(self, byte: u8, out: &mut Vec<u8>) -> Self {
+    fn step(self, tilde: u8, byte: u8, out: &mut Vec<u8>) -> Self {
         match (self, byte) {
             (EscapeState::Left, _) | (EscapeState::Tilde, b'.') => return EscapeState::Left,
-            (EscapeState::LineStart, b'~') => return EscapeState::Tilde,
-            (EscapeState::Tilde, b'~') => out.push(b'~'),
-            (EscapeState::Tilde, byte) => out.extend([b'~', byte]),
+            (EscapeState::LineStart, byte) if byte == tilde => return EscapeState::Tilde,
+            (EscapeState::Tilde, byte) if byte == tilde => out.push(tilde),
+            (EscapeState::Tilde, byte) => out.extend([tilde, byte]),
             (_, byte) => out.push(byte),
         }
         match byte {
@@ -79,9 +98,10 @@ impl EscapeState {
 }
 
 impl<R> Escape<R> {
-    pub fn new(input: R) -> Self {
+    pub fn new(input: R, escape: Option<u8>) -> Self {
         Escape {
             input,
+            escape,
             state: EscapeState::LineStart,
             passed: Vec::new(),
             sent: 0,
@@ -96,9 +116,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for Escape<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        let Some(tilde) = this.escape else {
+            return Pin::new(&mut this.input).poll_read(cx, buf);
+        };
         while this.sent == this.passed.len() {
             if this.state == EscapeState::Left {
-                return Poll::Ready(Err(io::Error::other("disconnected by ~.")));
+                return Poll::Ready(Err(io::Error::other(
+                    "disconnected by the escape character",
+                )));
             }
             let mut typed = [0u8; 4096];
             let mut typed = ReadBuf::new(&mut typed);
@@ -108,13 +133,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for Escape<R> {
             if typed.filled().is_empty() {
                 if this.state == EscapeState::Tilde {
                     this.state = EscapeState::MidLine;
-                    this.passed.push(b'~');
+                    this.passed.push(tilde);
                     continue;
                 }
                 return Poll::Ready(Ok(()));
             }
             for &byte in typed.filled() {
-                this.state = this.state.step(byte, &mut this.passed);
+                this.state = this.state.step(tilde, byte, &mut this.passed);
             }
         }
         let rest = &this.passed[this.sent..];
@@ -154,9 +179,8 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
-        Escape::new(Pieces(
-            typed.iter().map(|t| t.as_bytes().to_vec()).collect(),
-        ))
+        let pieces = typed.iter().map(|t| t.as_bytes().to_vec()).collect();
+        Escape::new(Pieces(pieces), Some(b'~'))
     }
 
     #[tokio::test]

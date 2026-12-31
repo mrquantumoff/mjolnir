@@ -67,11 +67,13 @@ pub enum TunnelMsg {
         message: String,
     },
     /// Client: run a program for stream `stream`, on a terminal of size
-    /// `tty` if there is one. Without one, its stderr travels as stream
+    /// `tty` if there is one. The server refuses a `user` it does not run
+    /// as. Without one, its stderr travels as stream
     /// `stream + 1`, over one connection.
     Shell {
         stream: u32,
         conns: u32,
+        user: Option<String>,
         command: Option<String>,
         env: Vec<(String, String)>,
         tty: Option<WindowSize>,

@@ -21,6 +21,8 @@ use mjolnir::{
     SendConfig, load_authorized_entries, parse_size, shutdown, terminal, transfer_keys, web,
 };
 
+mod shell_cli;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -157,37 +159,10 @@ enum Cmd {
     },
     /// Open a shell on a tunnel server, or run a command there.
     ///
-    /// Exits with the command's status, or with 255 if mjolnir itself
-    /// fails. On a terminal, `~.` at the start of a line disconnects and
-    /// `~~` types one `~`.
-    Shell {
-        /// Tunnel server address, HOST:PORT.
-        addr: String,
-        #[arg(long)]
-        key: PathBuf,
-        /// The tunnel server's public key.
-        #[arg(long)]
-        peer: PublicKey,
-        /// Reach the server through another tunnel server, which must permit
-        /// this key to open it (repeatable, first hop first).
-        #[arg(short = 'J', long = "jump", value_name = "KEY@HOST:PORT")]
-        jumps: Vec<Jump>,
-        /// Run on a terminal even if stdin or stdout here is not one.
-        #[arg(short = 't', long, conflicts_with = "no_tty")]
-        tty: bool,
-        /// Run without a terminal even if stdin and stdout here are one.
-        #[arg(short = 'T', long)]
-        no_tty: bool,
-        /// Connections to stripe the output across.
-        #[arg(short = 'n', long, default_value_t = 1)]
-        connections: u32,
-        #[arg(long, value_enum, default_value_t = Cipher::default())]
-        cipher: Cipher,
-        /// Command for the remote user's shell, its words joined with
-        /// spaces; a login shell without one.
-        #[arg(trailing_var_arg = true, value_name = "COMMAND")]
-        command: Vec<String>,
-    },
+    /// Takes ssh's options where they apply. Exits with the command's
+    /// status, or with 255 if mjolnir itself fails. On a terminal, `~.` at
+    /// the start of a line disconnects and `~~` types one `~`.
+    Shell(Box<shell_cli::ShellArgs>),
     /// Accept tunnel clients and carry their forwards and shells.
     TunnelServer {
         #[arg(long)]
@@ -492,38 +467,13 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 }
             })?;
         }
-        Cmd::Shell {
-            addr,
-            key,
-            peer,
-            jumps,
-            tty,
-            no_tty,
-            connections,
-            cipher,
-            command,
-        } => {
-            let result = PrivateKey::load(&key).and_then(|key| {
-                let cfg = tunnel::ClientConfig {
-                    addr,
-                    key,
-                    peer,
-                    jumps,
-                    cipher,
-                    conns: connections,
-                    local: Vec::new(),
-                    remote: Vec::new(),
-                    verbose: false,
-                };
-                let tty = tty || (!no_tty && terminal::is_terminal());
-                let command = (!command.is_empty()).then(|| command.join(" "));
-                block_on(shell(cfg, command, tty))
-            });
-            // As ssh does, so a script can tell a failure to connect from
-            // most failures of the command.
-            std::process::exit(result.unwrap_or_else(|e| {
-                eprintln!("mjolnir: {e:#}");
-                255
+        Cmd::Shell(args) => {
+            let status = block_on(shell_cli::run(*args, stopped()));
+            std::process::exit(status.unwrap_or_else(|e| {
+                if !terminal::OutputClosed::caused(&e) {
+                    eprintln!("mjolnir: {e:#}");
+                }
+                shell_cli::FAILED
             }));
         }
         Cmd::TunnelServer {
@@ -766,56 +716,6 @@ fn installed_run(command_line: &[OsString]) -> Option<(PathBuf, PathBuf, Vec<OsS
             cwd, log, command, ..
         }) => Some((cwd, log, command)),
         _ => None,
-    }
-}
-
-/// Runs a command, or a login shell, on the server, and returns its status.
-async fn shell(cfg: tunnel::ClientConfig, command: Option<String>, tty: bool) -> Result<i32> {
-    let work = async {
-        let client = tunnel::TunnelClient::connect(cfg).await?;
-        let size = terminal::sizes()?;
-        let request = tunnel::ShellRequest {
-            command,
-            env: terminal::environment(tty),
-            tty: tty.then(|| *size.borrow()),
-        };
-        // Left when this future ends, however it ends.
-        let raw = std::cell::OnceCell::new();
-        let started = || {
-            if tty && terminal::stdin_is_terminal() {
-                let _ = raw.set(terminal::RawMode::enter()?);
-            }
-            Ok(())
-        };
-        if tty {
-            let input = terminal::Escape::new(terminal::input());
-            client
-                .shell(
-                    request,
-                    input,
-                    terminal::output(),
-                    tokio::io::sink(),
-                    size,
-                    started,
-                )
-                .await
-        } else {
-            client
-                .shell(
-                    request,
-                    tokio::io::stdin(),
-                    tokio::io::stdout(),
-                    tokio::io::stderr(),
-                    size,
-                    started,
-                )
-                .await
-        }
-    };
-    tokio::select! {
-        status = work => status,
-        () = stopped() => bail!("interrupted"),
-        signal = terminal::terminated() => bail!("stopped by {signal}"),
     }
 }
 

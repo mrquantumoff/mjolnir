@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, ChildStderr, Command};
@@ -93,6 +93,17 @@ impl Drop for Process {
 /// Starts what `request` asks for.
 pub fn spawn(request: &ShellRequest) -> Result<Program> {
     let user = User::current();
+    if let Some(asked) = &request.user {
+        let name = user
+            .name
+            .as_deref()
+            .unwrap_or(OsStr::new("a user without a name"));
+        ensure!(
+            name == OsStr::new(asked),
+            "this server runs shells as {}, not as {asked}",
+            name.display()
+        );
+    }
     let mut command = Command::new(&user.shell);
     let name = user.shell.file_name().unwrap_or(user.shell.as_os_str());
     match &request.command {

@@ -1,10 +1,15 @@
 use std::io;
+use std::os::fd::RawFd;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncRead, AsyncWrite};
+use anyhow::{Context as _, Result};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use super::OutputClosed;
 use crate::tunnel::WindowSize;
 
 /// The terminal on stdin, passing every key through, until dropped.
@@ -41,12 +46,140 @@ fn check(rc: libc::c_int) -> io::Result<()> {
     }
 }
 
-pub fn input() -> impl AsyncRead + Unpin + Send + 'static {
-    tokio::io::stdin()
+/// Stdin. `raw` is for Windows, where a raw console is read its own way.
+pub fn input(_raw: bool) -> impl AsyncRead + Unpin + Send + 'static {
+    Stdio::Idle(0)
 }
 
 pub fn output() -> impl AsyncWrite + Unpin + Send + 'static {
-    tokio::io::stdout()
+    Stdio::Idle(1)
+}
+
+pub fn errors() -> impl AsyncWrite + Unpin + Send + 'static {
+    Stdio::Idle(2)
+}
+
+/// One of this process's standard streams, read or written on a thread
+/// that may block. Whoever started this process may have made the stream
+/// nonblocking, as rsync does, and may do so at any time. The standard
+/// library, and tokio with it, then fails and loses data; this waits.
+enum Stdio {
+    Idle(RawFd),
+    Busy(RawFd, JoinHandle<io::Result<Vec<u8>>>),
+}
+
+/// Most bytes one call moves.
+const CHUNK: usize = 64 << 10;
+
+impl Stdio {
+    fn fd(&self) -> RawFd {
+        match self {
+            Stdio::Idle(fd) | Stdio::Busy(fd, _) => *fd,
+        }
+    }
+
+    fn start(&mut self, work: impl FnOnce(RawFd) -> io::Result<Vec<u8>> + Send + 'static) {
+        let fd = self.fd();
+        *self = Stdio::Busy(fd, tokio::task::spawn_blocking(move || work(fd)));
+    }
+
+    /// Waits for the call in progress, if any, and gives what it read.
+    fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
+        let Stdio::Busy(fd, call) = self else {
+            return Poll::Ready(Ok(Vec::new()));
+        };
+        let done = ready!(Pin::new(call).poll(cx));
+        *self = Stdio::Idle(*fd);
+        Poll::Ready(done.unwrap_or_else(|e| Err(io::Error::other(e))))
+    }
+}
+
+/// Repeats `call`, a read or a write on `fd`, until it gets somewhere.
+fn persist(
+    fd: RawFd,
+    events: libc::c_short,
+    call: impl Fn() -> libc::ssize_t,
+) -> io::Result<usize> {
+    loop {
+        if let Ok(n) = usize::try_from(call()) {
+            return Ok(n);
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                let mut wait = libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                };
+                // SAFETY: the kernel reads and fills one `pollfd`.
+                unsafe { libc::poll(&mut wait, 1, -1) };
+            }
+            _ => return Err(e),
+        }
+    }
+}
+
+impl AsyncRead for Stdio {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Stdio::Idle(_) = *self {
+            let room = buf.remaining().min(CHUNK);
+            self.start(move |fd| {
+                let mut read = vec![0u8; room];
+                let to = read.as_mut_ptr();
+                // SAFETY: the kernel fills at most the `room` bytes of `read`.
+                let n = persist(fd, libc::POLLIN, || unsafe {
+                    libc::read(fd, to.cast(), room)
+                })?;
+                read.truncate(n);
+                Ok(read)
+            });
+        }
+        let read = ready!(self.poll_done(cx))?;
+        buf.put_slice(&read);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Stdio {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_done(cx))?;
+        let taken = buf[..buf.len().min(CHUNK)].to_vec();
+        let n = taken.len();
+        self.start(move |fd| {
+            let mut left = &taken[..];
+            while !left.is_empty() {
+                let wrote = persist(fd, libc::POLLOUT, || {
+                    // SAFETY: the kernel reads at most `left.len()` bytes.
+                    unsafe { libc::write(fd, left.as_ptr().cast(), left.len()) }
+                });
+                let wrote = wrote.map_err(|e| match e.kind() {
+                    io::ErrorKind::BrokenPipe => io::Error::other(OutputClosed),
+                    _ => e,
+                })?;
+                left = &left[wrote..];
+            }
+            Ok(Vec::new())
+        });
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_done(cx).map_ok(drop)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
 }
 
 /// The terminal's size now and whenever it changes.

@@ -90,15 +90,17 @@ mjolnir tunnel-server --key server.key --allow <CLIENT_PUBLIC_KEY> --permit-shel
 
 ```sh
 # A login shell, or a command. Full-screen programs work as over ssh.
-mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY>
-mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> htop
+mjolnir shell -i client.key --peer <SERVER_PUBLIC_KEY> server.example
+mjolnir shell -i client.key --peer <SERVER_PUBLIC_KEY> -t server.example htop
 
 # The same, through a server that can reach it.
-mjolnir shell inner.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
-    -J <RELAY_PUBLIC_KEY>@relay.example:7778
+mjolnir shell -i client.key --peer <SERVER_PUBLIC_KEY> \
+    -J <RELAY_PUBLIC_KEY>@relay.example inner.example
 ```
 
-The shell runs as the user that runs the server. See
+It takes ssh's options, so rsync, git, and scp can use it in ssh's place.
+With the default key and a `known_hosts` file, `mjolnir shell HOST` is
+enough. The shell runs as the user that runs the server. See
 [docs/TUNNEL.md](docs/TUNNEL.md#shells).
 
 ## Running as a service

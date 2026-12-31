@@ -13,6 +13,8 @@ use curve25519_dalek::montgomery::MontgomeryPoint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::tunnel::{DEFAULT_PORT, HostPort};
+
 mod private_file;
 
 /// A key file is one line of base64; anything past this is not a key.
@@ -212,6 +214,44 @@ pub fn default_key_path() -> Result<PathBuf> {
     Ok(config.join("mjolnir").join("mjolnir.key"))
 }
 
+/// `known_hosts` beside the default key: the pinned public keys of servers.
+pub fn default_known_hosts_path() -> Result<PathBuf> {
+    Ok(default_key_path()?.with_file_name("known_hosts"))
+}
+
+/// The public key a known-hosts file pins for `addr`: one `HOST[:PORT] KEY`
+/// per line, `#` comments and blank lines ignored, and the tunnel port
+/// where none is given. `None` if the file or the line does not exist.
+/// mjolnir never writes this file: a key is only ever trusted because the
+/// user put it there.
+pub fn known_host_key(path: &Path, addr: &HostPort) -> Result<Option<PublicKey>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    for (n, line) in text.lines().enumerate() {
+        let mut fields = line.split_whitespace();
+        let Some(host) = fields.next().filter(|host| !host.starts_with('#')) else {
+            continue;
+        };
+        let bad = || format!("{} line {}", path.display(), n + 1);
+        let key = fields
+            .next()
+            .context("no key after the host")
+            .with_context(bad)?;
+        let key: PublicKey = key.parse().with_context(bad)?;
+        let known = host.parse().unwrap_or_else(|_| HostPort {
+            host: host.trim_matches(['[', ']']).into(),
+            port: DEFAULT_PORT,
+        });
+        if known.port == addr.port && known.host.eq_ignore_ascii_case(&addr.host) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
 /// One line of an authorized-keys file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedKey {
@@ -402,6 +442,27 @@ mod tests {
         let shown = format!("{key:?}");
         assert!(!shown.contains(&B64.encode([7u8; 32])));
         assert!(shown.contains(&key.public_key().to_string()));
+    }
+
+    #[test]
+    fn known_hosts_pin_a_key_per_host_and_port() {
+        let keys: Vec<_> = (0..4)
+            .map(|_| PrivateKey::generate().public_key())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        let find = |addr: &str| known_host_key(&path, &addr.parse().unwrap());
+        assert_eq!(find("vps:7778").unwrap(), None, "no file");
+        let [a, b, c, d] = keys[..] else { panic!() };
+        let text = format!("# mine\n\nvps {a} home\nvps:99 {b}\n[::1]:5 {c}\nfe80::1 {d}\n");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(find("VPS:7778").unwrap(), Some(a));
+        assert_eq!(find("vps:99").unwrap(), Some(b));
+        assert_eq!(find("[::1]:5").unwrap(), Some(c));
+        assert_eq!(find("[fe80::1]:7778").unwrap(), Some(d));
+        assert_eq!(find("vps:98").unwrap(), None);
+        std::fs::write(&path, "vps:7778 AAAA\n").unwrap();
+        assert!(format!("{:#}", find("vps:7778").unwrap_err()).contains("line 1"));
     }
 
     #[test]

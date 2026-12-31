@@ -893,7 +893,12 @@ impl Shared {
         &self,
         request: ShellRequest,
     ) -> Result<(u32, oneshot::Receiver<ShellOutcome>)> {
-        let ShellRequest { command, env, tty } = request;
+        let ShellRequest {
+            user,
+            command,
+            env,
+            tty,
+        } = request;
         let streams = if tty.is_some() { 1 } else { 2 };
         let (outcome, outcome_rx) = oneshot::channel();
         let stream = self
@@ -902,6 +907,7 @@ impl Shared {
                 TunnelMsg::Shell {
                     stream,
                     conns: self.conns,
+                    user,
                     command,
                     env,
                     tty,

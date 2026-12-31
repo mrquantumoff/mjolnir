@@ -685,6 +685,7 @@ impl Session {
             TunnelMsg::Shell {
                 stream,
                 conns,
+                user,
                 command,
                 env,
                 tty,
@@ -696,7 +697,12 @@ impl Session {
                 } else {
                     Ok(())
                 };
-                let request = ShellRequest { command, env, tty };
+                let request = ShellRequest {
+                    user,
+                    command,
+                    env,
+                    tty,
+                };
                 // Without a terminal, stderr is a stream of its own.
                 let (output, errors) = if tty.is_some() {
                     let admitted = self.admit_streams(stream, [conns], permitted).await?;

@@ -120,28 +120,71 @@ as a Windows service](SERVICE.md).
 mjolnir tunnel-server --key server.key --allow <CLIENT_PUBLIC_KEY> --permit-shell
 
 # A login shell on a terminal.
-mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY>
+mjolnir shell -i client.key --peer <SERVER_PUBLIC_KEY> server.example
 
 # A command. In a pipeline its output passes through unchanged.
-mjolnir shell server.example:7778 --key client.key --peer <SERVER_PUBLIC_KEY> \
+mjolnir shell -i client.key --peer <SERVER_PUBLIC_KEY> server.example \
     'tar -C /srv -c data' | tar -x
 ```
 
-`mjolnir shell <HOST:PORT> [COMMAND...]` takes `--key`, `--peer`, `-J`,
-`-n`, and `--cipher` as `tunnel` does, and:
+`mjolnir shell [OPTIONS] [USER@]HOST[:PORT] [COMMAND...]` takes ssh's
+options where they apply, with ssh's meaning:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-t, --tty` | on if stdin and stdout are terminals | run on a terminal |
-| `-T, --no-tty` | | run without one |
+| `-i, --key PATH` | `mjolnir.key` in the config directory | this host's private key |
+| `--peer KEY` | from `known_hosts` | the server's public key |
+| `-p, --port PORT` | `7778` | the server's port, if `HOST` does not name one |
+| `-l, --login USER` | | same as `USER@`; the server refuses a user other than the one it runs as |
+| `-J, --jump HOP,...` | | [jump hosts](#jump-hosts), as `[KEY@]HOST[:PORT]`; the key comes from `known_hosts` if left out |
+| `-t` | | run a command on a terminal, if stdin is one; `-tt` even if not |
+| `-T` | | run without a terminal |
+| `-n` | | read nothing from stdin |
+| `-N` | | run nothing, for use with `-L` and `-R` |
+| `-L`, `-R`, `-W` | | forward as `mjolnir tunnel` does, beside the shell for `-L` and `-R` |
+| `-e CHAR` | `~` | escape character, `^X` for a control character, or `none` |
+| `-c, --cipher NAME` | as for `tunnel` | also takes ssh's names, such as `aes256-gcm@openssh.com` |
+| `-s` | | the command is a subsystem; only `sftp`, where the server has OpenSSH's `sftp-server` |
+| `-o KEY=VALUE` | | `Port`, `User`, `IdentityFile`, `UserKnownHostsFile`, `ProxyJump`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings` |
+| `-v` | off | log every stream |
+| `--connections N` | `1` | connections per stream, 1 to 32; `-n` in `tunnel` |
 
-Everything after `HOST:PORT` that is not an option is the command. Put `--`
-before a command that has options of its own. Its words are joined with
-spaces and given to the user's shell with `-c`, as ssh does, so quote what
-that shell should not split. Without a command, the user's shell starts
-as a login shell. It runs in the home directory with the server's
-environment, plus `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`, and `LC_*` from
-the client. The server takes no other variables.
+`-q`, `-C`, `-x`, `-a`, `-k`, and `-o` options that change nothing here,
+such as `BatchMode` and `ServerAliveInterval`, are taken and ignored.
+mjolnir does not compress. Anything else fails, `-A`, `-X`, and `-D`
+included, rather than being dropped silently. `~/.ssh/config` is not read.
+
+The config directory is `~/.config/mjolnir` on Linux,
+`~/Library/Application Support/mjolnir` on macOS, and `%APPDATA%\mjolnir`
+on Windows. Its `known_hosts` file pins one server per line, by the name you
+type and its port:
+
+```
+server.example 7rS1...=
+relay.example:7779 q3Vd...=
+```
+
+mjolnir never adds to the file and never offers to. A server without a line
+or a `--peer` is refused.
+
+Programs that run ssh can run `mjolnir shell` instead:
+
+```sh
+rsync -a -e 'mjolnir shell' server.example:/srv/data/ data/
+GIT_SSH_COMMAND='mjolnir shell' git clone server.example:repo.git
+```
+
+scp and sftp take a single program for `-S`, so give them a script that
+runs `exec mjolnir shell "$@"`.
+
+The first word that is not an option after `HOST` starts the command, and
+everything from there on belongs to it. Its words are joined with spaces
+and given to the user's shell with `-c`, as ssh does, so quote what that
+shell should not split. Without a command, the user's shell starts as a
+login shell, on a terminal if stdin is one. It runs in the home directory
+with the server's environment, plus `TERM`, `COLORTERM`, `LANG`,
+`LANGUAGE`, and `LC_*` from the client. The server takes no other
+variables.
 
 `mjolnir shell` exits with the command's status, or 128 plus the signal
 number if a signal ended it. It exits with 255 when mjolnir itself fails.
@@ -170,8 +213,8 @@ The client runs on Windows too. The server's side needs Linux or macOS.
 ## Jump hosts
 
 `-J KEY@HOST:PORT` on `tunnel` and `shell` reaches the server through
-another tunnel server. `KEY` is that server's public key. Each `-J` is one
-hop, in order, and the last hop connects to the address the command names,
+another tunnel server. `KEY` is that server's public key, which `shell`
+also finds in `known_hosts`. Each `-J` is one hop, in order, and the last hop connects to the address the command names,
 so names resolve there and not on the client.
 
 A jump host needs nothing but permission for the next address, for the same
@@ -292,7 +335,7 @@ ChaCha20-Poly1305(k, nonce = 0u32 | counter u64, postcard(msg))`), at most
 | 6 | `Incoming { listener, stream, from }` | S to C | listener `listener` accepted `from`; it travels as stream `stream` |
 | 7 | `Close { stream, message }` | both | stream `stream` failed to start |
 | 8 | `Error { message }` | both | the sender is ending the session |
-| 9 | `Shell { stream, conns, command, env, tty }` | C to S | run a program as stream `stream` over `conns` connections; `tty` is its terminal's size (`cols, rows, xpixel, ypixel`, each u16), if it gets one |
+| 9 | `Shell { stream, conns, user, command, env, tty }` | C to S | run a program as stream `stream` over `conns` connections, refused if `user` names another user than the server's; `tty` is its terminal's size (`cols, rows, xpixel, ypixel`, each u16), if it gets one |
 | 10 | `Resize { stream, size }` | C to S | the terminal of shell `stream` has a new size |
 | 11 | `Exited { stream, status }` | S to C | the program of shell `stream` exited; its output may still be on the way |
 

@@ -2,7 +2,8 @@
 
 Keys are pinned in the WireGuard and SSH style. The sender only talks to the
 holder of the receiver key it passed with `--peer`, and the receiver only
-accepts senders whose keys it was given. There are no certificates and no
+accepts senders whose keys it was given. `mjolnir shell` can take a
+server's key from a `known_hosts` file instead, which only you write. There are no certificates and no
 trust on first use. The handshake is `Noise_IK_25519_ChaChaPoly_SHA256` as
 implemented by the [snow](https://crates.io/crates/snow) crate; mjolnir does
 not implement Noise itself. It does supply the primitives snow runs on, so

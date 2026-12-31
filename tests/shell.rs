@@ -70,6 +70,7 @@ const SIZE: WindowSize = WindowSize {
 
 fn request(command: &str, tty: bool) -> ShellRequest {
     ShellRequest {
+        user: None,
         command: Some(command.into()),
         env: vec![("TERM".into(), "xterm-test".into())],
         tty: tty.then_some(SIZE),
@@ -407,11 +408,11 @@ impl Cli {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mjolnir"));
         command
             .arg("shell")
-            .arg(self.server.addr.to_string())
             .arg("--key")
             .arg(self.dir.path().join("key"))
             .arg("--peer")
             .arg(self.server.key.to_string())
+            .arg(self.server.addr.to_string())
             .args(args)
             .kill_on_drop(true);
         command
@@ -522,7 +523,7 @@ async fn the_cli_takes_over_a_terminal_and_gives_it_back() {
     let cli = Cli::new().await;
     let mut screen = Screen::new();
     assert!(!screen.is_raw());
-    let mut child = screen.attach(cli.command(&["--", "stty size; PS1='% ' exec sh -i"]));
+    let mut child = screen.attach(cli.command(&["-t", "stty size; PS1='% ' exec sh -i"]));
     screen.read_until("33 77").await;
     assert!(screen.is_raw());
     // Ctrl-C goes to the program there, not to mjolnir here.
@@ -539,7 +540,7 @@ async fn the_cli_takes_over_a_terminal_and_gives_it_back() {
 
     // `~.` leaves a program that would not, and so does SIGTERM.
     for by_signal in [false, true] {
-        let mut child = screen.attach(cli.command(&["--", "echo up; sleep 600"]));
+        let mut child = screen.attach(cli.command(&["-t", "echo up; sleep 600"]));
         screen.read_until("up").await;
         assert!(screen.is_raw());
         if by_signal {
@@ -551,4 +552,83 @@ async fn the_cli_takes_over_a_terminal_and_gives_it_back() {
         assert_eq!(status.code(), Some(255));
         assert!(!screen.is_raw(), "the terminal was left raw");
     }
+}
+
+/// rsync gives the program it runs nonblocking pipes, and what fails on
+/// them loses data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_works_on_nonblocking_pipes() {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    let cli = Cli::new().await;
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    ours.set_nonblocking(true).unwrap();
+    assert!(theirs.as_raw_fd() > 2);
+    let theirs = OwnedFd::from(theirs);
+    let mut command = cli.command(&["cat"]);
+    command.stdin(theirs.try_clone().unwrap()).stdout(theirs);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let (mut r, mut w) = tokio::net::UnixStream::from_std(ours).unwrap().into_split();
+    let data: Vec<u8> = (0..20u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+    let sent = data.clone();
+    let sending = tokio::spawn(async move {
+        w.write_all(&sent).await.unwrap();
+        w.shutdown().await.unwrap();
+    });
+    let mut got = Vec::new();
+    // Read slowly at first, so the pipe fills up.
+    sleep(Duration::from_millis(500)).await;
+    timeout(LIMIT, r.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    sending.await.unwrap();
+    assert!(got == data, "{} bytes came", got.len());
+    assert!(child.wait().await.unwrap().success());
+}
+
+/// The parts of ssh's command line that reach the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_takes_sshs_options() {
+    let cli = Cli::new().await;
+    let known_hosts = cli.dir.path().join("known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!("{} {}\n", cli.server.addr, cli.server.key),
+    )
+    .unwrap();
+    let port = cli.server.addr.port().to_string();
+    let run = |args: &[&str]| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mjolnir"))
+            .arg("shell")
+            .arg("-i")
+            .arg(cli.dir.path().join("key"))
+            .arg(format!("-oUserKnownHostsFile={}", known_hosts.display()))
+            .args(args)
+            .stdin(Stdio::null())
+            .output();
+        async move { timeout(LIMIT, output).await.unwrap().unwrap() }
+    };
+    let me = run(&["-p", &port, "127.0.0.1", "id", "-un"]).await;
+    let me = text(&me.stdout).trim().to_string();
+    assert!(!me.is_empty());
+    let as_me = format!("{me}@127.0.0.1");
+    let out = run(&["-p", &port, &as_me, "echo", "$((1 + 1))"]).await;
+    assert_eq!(text(&out.stdout), "2\n");
+    let out = run(&["-p", &port, "-l", "someone-else", "127.0.0.1", "true"]).await;
+    assert_eq!(out.status.code(), Some(255));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!("runs shells as {me}, not as someone-else")),
+        "{err}"
+    );
+    // A key is never trusted for having been offered.
+    let out = run(&["-p", "1", "127.0.0.1", "true"]).await;
+    assert_eq!(out.status.code(), Some(255));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("public key of 127.0.0.1:1 is not known"),
+        "{err}"
+    );
 }

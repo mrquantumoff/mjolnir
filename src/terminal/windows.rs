@@ -92,13 +92,12 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// The keys typed, as UTF-8. The standard library's stdin would take
-/// Ctrl-Z as the end of the input.
-pub fn input() -> impl AsyncRead + Unpin + Send + 'static {
+/// Stdin, or on a raw console the keys typed, as UTF-8. The standard
+/// library's stdin would take Ctrl-Z there as the end of the input.
+pub fn input(raw: bool) -> impl AsyncRead + Unpin + Send + 'static {
     let (mut keys, input) = tokio::io::duplex(64 << 10);
     let runtime = tokio::runtime::Handle::current();
-    if mode(stdin()).is_err() {
-        // Not a console, so its bytes are what they are.
+    if !raw {
         tokio::spawn(async move {
             let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut keys).await;
         });
@@ -155,6 +154,10 @@ pub fn output() -> impl AsyncWrite + Unpin + Send + 'static {
         assert!(ok != 0, "stdout cannot be duplicated");
         tokio::fs::File::from_std(OwnedHandle::from_raw_handle(copy).into())
     }
+}
+
+pub fn errors() -> impl AsyncWrite + Unpin + Send + 'static {
+    tokio::io::stderr()
 }
 
 /// The console's size now and whenever it changes.
