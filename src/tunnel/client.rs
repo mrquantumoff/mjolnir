@@ -210,14 +210,15 @@ struct Shared {
     next_stream: Mutex<u32>,
     /// Bounded: a stream waits for room rather than piling requests up.
     ctrl: mpsc::Sender<TunnelMsg>,
-    /// Shells whose programs have not exited yet.
-    shells: std::sync::Mutex<HashMap<u32, oneshot::Sender<ShellOutcome>>>,
+    /// Who to tell what the server says of a stream: shells whose programs
+    /// have not exited yet, and `-L` streams still being opened.
+    waiting: std::sync::Mutex<HashMap<u32, oneshot::Sender<Outcome>>>,
 }
 
-/// A shell's exit status, or why the server closed its stream.
-type ShellOutcome = Result<i32, String>;
+/// A shell's exit status, or why the server closed the stream.
+type Outcome = Result<i32, String>;
 
-/// How long the server's reason for refusing a shell may take to arrive
+/// How long the server's reason for refusing a stream may take to arrive
 /// after its connections were closed.
 const REASON_WAIT: Duration = Duration::from_secs(2);
 
@@ -373,13 +374,12 @@ impl TunnelClient {
             };
             let (main_conns, error_conns) = match opened.await {
                 Ok(conns) => conns,
-                // The reason comes on the control connection.
-                Err(e) => match timeout(REASON_WAIT, &mut outcome).await {
-                    Ok(Ok(Err(why))) => {
+                Err(e) => match refusal(&mut outcome).await {
+                    Some(why) => {
                         answered.store(true, Relaxed);
-                        bail!("the server said: {}", escape(&why))
+                        return Err(why);
                     }
-                    _ => return Err(e),
+                    None => return Err(e),
                 },
             };
             answered.store(true, Relaxed);
@@ -668,7 +668,7 @@ impl Session {
                 budget: Budget::new(BUFFER_BUDGET),
                 next_stream: Mutex::new(0),
                 ctrl,
-                shells: Default::default(),
+                waiting: Default::default(),
             }),
             rx,
             writer,
@@ -734,17 +734,17 @@ impl Session {
                             tasks.spawn(serve_incoming(shared.clone(), stream, from, target));
                         }
                         TunnelMsg::Exited { stream, status } => {
-                            let Some(shell) = shared.take_shell(stream) else {
+                            let Some(shell) = shared.take_waiting(stream) else {
                                 break Err(anyhow!("protocol error: unknown shell {stream}"));
                             };
                             let _ = shell.send(Ok(status));
                         }
                         TunnelMsg::Close { stream, message } => {
-                            if let Some(shell) = shared.take_shell(stream) {
+                            if let Some(shell) = shared.take_waiting(stream) {
                                 let _ = shell.send(Err(message));
                                 continue;
                             }
-                            eprintln!("mjolnir: stream {stream}: the server said: {}", escape(&message));
+                            print_close(stream, &message);
                         }
                         TunnelMsg::Error { message } => {
                             break Err(anyhow!("the server reported an error: {}", escape(&message)));
@@ -890,16 +890,28 @@ impl Shared {
     /// Opens a `-L` stream to `target`: queues its `Open`, then opens its
     /// connections and waits for the server to admit them.
     async fn open(self: &Arc<Self>, target: &HostPort) -> Result<(u32, StreamCrypto, Vec<Conn>)> {
+        let (outcome, mut outcome_rx) = oneshot::channel();
         let id = self
-            .request(1, |stream| TunnelMsg::Open {
-                stream,
-                host: target.host.clone(),
-                port: target.port,
-                conns: self.conns,
+            .request(1, |stream| {
+                self.waiting.lock().unwrap().insert(stream, outcome);
+                TunnelMsg::Open {
+                    stream,
+                    host: target.host.clone(),
+                    port: target.port,
+                    conns: self.conns,
+                }
             })
             .await?;
-        let conns = self.open_conns(id, self.conns).await?;
-        Ok((id, self.crypto(id, self.conns), conns))
+        let opened = match self.open_conns(id, self.conns).await {
+            Ok(conns) => Ok((id, self.crypto(id, self.conns), conns)),
+            Err(e) => Err(refusal(&mut outcome_rx).await.unwrap_or(e)),
+        };
+        // From here on, the session prints what the server says of it.
+        self.take_waiting(id);
+        if let (Ok(_), Ok(Err(why))) = (&opened, outcome_rx.try_recv()) {
+            print_close(id, &why);
+        }
+        opened
     }
 
     /// Takes the next `streams` ids and queues the message that asks for
@@ -921,7 +933,7 @@ impl Shared {
     async fn request_shell(
         &self,
         request: ShellRequest,
-    ) -> Result<(u32, oneshot::Receiver<ShellOutcome>)> {
+    ) -> Result<(u32, oneshot::Receiver<Outcome>)> {
         let ShellRequest {
             user,
             command,
@@ -933,7 +945,7 @@ impl Shared {
         let (outcome, outcome_rx) = oneshot::channel();
         let stream = self
             .request(streams, |stream| {
-                self.shells.lock().unwrap().insert(stream, outcome);
+                self.waiting.lock().unwrap().insert(stream, outcome);
                 TunnelMsg::Shell {
                     stream,
                     conns: self.conns,
@@ -948,8 +960,8 @@ impl Shared {
         Ok((stream, outcome_rx))
     }
 
-    fn take_shell(&self, stream: u32) -> Option<oneshot::Sender<ShellOutcome>> {
-        self.shells.lock().unwrap().remove(&stream)
+    fn take_waiting(&self, stream: u32) -> Option<oneshot::Sender<Outcome>> {
+        self.waiting.lock().unwrap().remove(&stream)
     }
 
     fn crypto(&self, stream: u32, conns: u32) -> StreamCrypto {
@@ -995,6 +1007,19 @@ impl Shared {
             Ok(_) => {}
             Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
         }
+    }
+}
+
+fn print_close(stream: u32, why: &str) {
+    eprintln!("mjolnir: stream {stream}: the server said: {}", escape(why));
+}
+
+/// Why the server refused a stream whose connections did not open. The
+/// reason comes on the control connection, so perhaps after they closed.
+async fn refusal(outcome: &mut oneshot::Receiver<Outcome>) -> Option<anyhow::Error> {
+    match timeout(REASON_WAIT, outcome).await {
+        Ok(Ok(Err(why))) => Some(anyhow!("the server said: {}", escape(&why))),
+        _ => None,
     }
 }
 

@@ -893,12 +893,19 @@ async fn jumps_carry_a_session_through_other_servers() {
         run.abort();
     }
 
-    // The relay may open the middle server and nothing else.
-    let mut cfg = client_cfg(&inner, 1, &[], &[]);
-    cfg.jumps = vec![jump(&relay)];
-    let err = timeout(LIMIT, TunnelClient::connect(cfg)).await.unwrap();
-    let err = format!("{:#}", err.err().expect("the relay must refuse"));
-    assert!(err.contains("through the jump host"), "{err}");
+    // The relay may open the middle server and nothing else, and its reason
+    // is never lost, though it comes on another connection.
+    for _ in 0..20 {
+        let mut cfg = client_cfg(&inner, 1, &[], &[]);
+        cfg.jumps = vec![jump(&relay)];
+        let err = timeout(LIMIT, TunnelClient::connect(cfg)).await.unwrap();
+        let err = format!("{:#}", err.err().expect("the relay must refuse"));
+        let why = format!(
+            "through the jump host: the server said: {} is not permitted for this key",
+            inner.server
+        );
+        assert!(err.contains(&why), "{err}");
+    }
 
     // A jump host is pinned like any server.
     inner.server_key = PrivateKey::generate().public_key();
