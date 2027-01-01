@@ -18,7 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::authorize::{Asker, Authorize, Authorizer, Live, Questions};
-use super::conn::{Accepted, Conn, Origin, Source};
+use super::conn::{Conn, Origin, Source};
 #[cfg(unix)]
 use super::cover::Cover;
 use super::error::{Error, ErrorKind, Kind};
@@ -167,6 +167,8 @@ pub struct TunnelServer {
 struct Fed {
     conn: Conn,
     from: Origin,
+    /// What it is counted by until it has authenticated.
+    source: Source,
     /// Called once the connection has proven to be a client's.
     admitted: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -246,22 +248,29 @@ impl ServerHandle {
     /// events. A client makes such connections with a
     /// [`Dial`](super::Dial).
     ///
-    /// Returns once the server has taken the connection, which needs
-    /// [`TunnelServer::run`] to be going. Fails if the server is gone.
+    /// Returns once the connection is queued. A few fit while
+    /// [`TunnelServer::run`] is not going, and then this waits. A server that
+    /// stops before it came to a connection closes it. Fails if the server is
+    /// gone.
     pub async fn serve(&self, conn: Conn, from: impl Into<Origin>) -> Result<(), Error> {
-        self.feed(conn, from.into(), None).await
+        let from = from.into();
+        let source = from.source();
+        self.feed(conn, from, source, None).await
     }
 
     /// Like [`ServerHandle::serve`], and calls `admitted` when the
-    /// connection has proven to belong to a client that may come in.
+    /// connection has proven to belong to a client that may come in. Until
+    /// then, `source` is what it is counted by.
     #[cfg(feature = "iroh")]
     pub(super) async fn serve_telling(
         &self,
         conn: Conn,
         from: Origin,
+        source: Source,
         admitted: impl FnOnce() + Send + 'static,
     ) -> Result<(), Error> {
-        self.feed(conn, from, Some(Box::new(admitted))).await
+        self.feed(conn, from, source, Some(Box::new(admitted)))
+            .await
     }
 
     /// Completes once the server takes no more connections.
@@ -288,12 +297,14 @@ impl ServerHandle {
         &self,
         conn: Conn,
         from: Origin,
+        source: Source,
         admitted: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), Error> {
         let feed = self.0.upgrade().map(|shared| shared.feed.clone());
         let fed = Fed {
             conn,
             from,
+            source,
             admitted,
         };
         let sent = match feed {
@@ -440,6 +451,12 @@ impl Pending {
         }
     }
 
+    /// Whether so many are waiting that somebody may be after the places.
+    #[cfg(feature = "iroh")]
+    pub(super) fn crowded(&self) -> bool {
+        self.by_age.len() > MAX_PENDING / 2
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.by_age.len()
@@ -533,12 +550,22 @@ impl TunnelServer {
                     None => std::future::pending().await,
                 }
             };
-            let (stream, from, admitted) = tokio::select! {
+            let Fed {
+                conn,
+                from,
+                source,
+                admitted,
+            } = tokio::select! {
                 () = &mut stop => break,
                 // Never `None`: `self.shared` has a sender.
-                Some(fed) = self.fed.recv() => (Accepted::Other(fed.conn), fed.from, fed.admitted),
+                Some(fed) = self.fed.recv() => fed,
                 accepted = accept => match accepted {
-                    Ok((socket, from)) => (Accepted::Tcp(socket), from.into(), None),
+                    Ok((socket, from)) => Fed {
+                        conn: Conn::tcp(socket),
+                        from: from.into(),
+                        source: Source::Ip(from.ip()),
+                        admitted: None,
+                    },
                     Err(e) => {
                         self.shared.events.note(format_args!("accept failed: {e}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -546,7 +573,7 @@ impl TunnelServer {
                     }
                 },
             };
-            let (id, evicted) = self.shared.pending.lock().unwrap().admit(from.source());
+            let (id, evicted) = self.shared.pending.lock().unwrap().admit(source);
             let slot = PendingSlot {
                 shared: self.shared.clone(),
                 id,
@@ -554,7 +581,7 @@ impl TunnelServer {
             };
             let (shared, alive) = (self.shared.clone(), alive.clone());
             tokio::spawn(async move {
-                if let Err(e) = serve(&shared, stream, &from, slot, admitted).await {
+                if let Err(e) = serve(&shared, conn, &from, slot, admitted).await {
                     let error = format!("{e:#}");
                     shared.events.tell(Event::ConnectionFailed { from, error });
                 }
@@ -562,6 +589,8 @@ impl TunnelServer {
             });
         }
         self.shared.stop.send_replace(Stop::Soon);
+        self.fed.close();
+        while self.fed.try_recv().is_ok() {}
         drop(alive);
         let _ = timeout(Duration::from_secs(5), all_gone.recv()).await;
         Ok(())
@@ -603,14 +632,11 @@ struct Entrant {
 /// it.
 async fn serve(
     shared: &Arc<Shared>,
-    mut stream: Accepted,
+    mut stream: Conn,
     from: &Origin,
     slot: PendingSlot,
     tell: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<()> {
-    if let Accepted::Tcp(socket) = &stream {
-        prepare(socket);
-    }
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
     let evicted = slot.evicted.clone();
     let mut stop = shared.stop.subscribe();
@@ -630,16 +656,31 @@ async fn serve(
     match admitted {
         None => Ok(()),
         Some(Admitted::Control(entrant)) => {
-            control(shared, for_control(stream), from, *entrant).await
+            if let Some(socket) = stream.socket() {
+                // A small send buffer for control replies, so a client that
+                // stops reading fills it within a few hundred messages and
+                // the writer's own `CTRL_STALL` timeout fires; without it the
+                // kernel would buffer the whole bounded backlog and the writer
+                // would never block. Control messages are tiny and read
+                // promptly, so this never limits a live client.
+                let _ = socket2::SockRef::from(socket).set_send_buffer_size(CTRL_SEND_BUF);
+                prepare_control(socket);
+            }
+            control(shared, stream, from, *entrant).await
         }
         Some(Admitted::Stream {
             session,
             stream: id,
             conn,
-        }) => tokio::select! {
-            attached = session.attach(id, conn, for_stream(stream)) => attached,
-            () = stopped => Ok(()),
-        },
+        }) => {
+            if let Some(socket) = stream.socket() {
+                hold_back_unsent(socket);
+            }
+            tokio::select! {
+                attached = session.attach(id, conn, stream) => attached,
+                () = stopped => Ok(()),
+            }
+        }
     }
 }
 
@@ -647,11 +688,7 @@ async fn serve(
 /// the stream challenge and its MAC. Nothing here buffers more than a
 /// fixed few bytes for a peer that has not proven itself. `None` for a key
 /// that may not come in, which gets no answer.
-async fn admit(
-    shared: &Arc<Shared>,
-    stream: &mut Accepted,
-    from: &Origin,
-) -> Result<Option<Admitted>> {
+async fn admit(shared: &Arc<Shared>, stream: &mut Conn, from: &Origin) -> Result<Option<Admitted>> {
     let mut preamble = [0u8; 6];
     stream.read_exact(&mut preamble).await?;
     match ConnKind::from_preamble(&preamble)? {
@@ -724,43 +761,9 @@ async fn admit(
     }
 }
 
-/// Sets a control connection's options.
-fn for_control(accepted: Accepted) -> Conn {
-    match accepted {
-        Accepted::Tcp(socket) => {
-            // A small send buffer for control replies, so a client that stops
-            // reading fills it within a few hundred messages and the writer's
-            // own `CTRL_STALL` timeout fires; without it the kernel would
-            // buffer the whole bounded backlog and the writer would never
-            // block. Control messages are tiny and read promptly, so this
-            // never limits a live client.
-            let _ = socket2::SockRef::from(&socket).set_send_buffer_size(CTRL_SEND_BUF);
-            prepare_control(&socket);
-            Conn::tcp(socket)
-        }
-        Accepted::Other(conn) => conn,
-    }
-}
-
-/// Sets a stream connection's options.
-fn for_stream(accepted: Accepted) -> Conn {
-    match accepted {
-        Accepted::Tcp(socket) => {
-            hold_back_unsent(&socket);
-            Conn::tcp(socket)
-        }
-        Accepted::Other(conn) => conn,
-    }
-}
-
 /// Registers the session, answers `Welcome`, and serves the session until
 /// its control connection ends.
-async fn control(
-    shared: &Arc<Shared>,
-    Conn { r, w }: Conn,
-    from: &Origin,
-    entrant: Entrant,
-) -> Result<()> {
+async fn control(shared: &Arc<Shared>, conn: Conn, from: &Origin, entrant: Entrant) -> Result<()> {
     let Entrant {
         keys,
         live,
@@ -771,6 +774,7 @@ async fn control(
     } = entrant;
     let peer = live.live.key;
     let events = &shared.events;
+    let (r, w) = conn.into_halves();
     let mut tx = CtrlTx::new(w, &keys, false);
     let rx = rx.with_reader(|()| BufReader::new(r));
     let place = match cipher.ensure_supported() {
@@ -780,10 +784,18 @@ async fn control(
     let place = match place {
         Ok(place) => place,
         Err(why) => {
-            tx.send(&TunnelMsg::Error {
+            let error = TunnelMsg::Error {
                 message: why.clone(),
-            })
-            .await?;
+            };
+            let mut stop = shared.stop.subscribe();
+            let sent = tokio::select! {
+                sent = timeout(CTRL_STALL, tx.send(&error)) => sent,
+                // The guard `wait_for` returns is not `Send`; drop it here.
+                () = async { drop(stop.wait_for(|&stop| stop != Stop::No).await) } => Ok(Ok(())),
+            };
+            if let Ok(sent) = sent {
+                sent?;
+            }
             events.tell(Event::Refused {
                 from: from.clone(),
                 key: peer,
@@ -794,6 +806,12 @@ async fn control(
     };
     let pace = Arc::new(Pace::new(permits.rate.or(shared.limits.rate)));
     let (ctrl, ctrl_rx) = mpsc::channel(CTRL_QUEUE);
+    // Ahead of everything else, and sent by the session's writer, which does
+    // not wait forever for a client that reads nothing.
+    let welcome = TunnelMsg::Welcome {
+        max_conns: shared.limits.conns_per_stream,
+    };
+    ctrl.try_send(welcome).expect("the queue is empty");
     let route = proto::route(&keys);
     let session = Arc::new(Session {
         _place: place,
@@ -817,7 +835,7 @@ async fn control(
         terminals: Mutex::new(HashMap::new()),
         next_server_stream: AtomicU32::new(0),
     });
-    // Registered before `Welcome` goes out, so a stream connection the
+    // Registered before the writer sends `Welcome`, so a stream connection the
     // client opens on seeing it always finds the session.
     shared
         .sessions
@@ -828,16 +846,9 @@ async fn control(
         from: from.clone(),
         key: peer,
     });
-    let result = async {
-        tx.send(&TunnelMsg::Welcome {
-            max_conns: shared.limits.conns_per_stream,
-        })
-        .await?;
-        let stop = shared.stop.subscribe();
-        let over = session.watch_over(&shared.asker, &live.live, asked);
-        session.run(tx, rx, ctrl_rx, stop, over).await
-    }
-    .await;
+    let stop = shared.stop.subscribe();
+    let over = session.watch_over(&shared.asker, &live.live, asked);
+    let result = session.run(tx, rx, ctrl_rx, stop, over).await;
     shared.sessions.lock().unwrap().remove(&route);
     events.tell(Event::SessionEnded {
         from: from.clone(),
@@ -1015,10 +1026,13 @@ impl Session {
             }
         };
         reader.abort();
-        tasks.shutdown().await;
-        if let Some(why) = told {
-            self.say_goodbye(why, &mut writer).await;
-        }
+        // At once, so that the reason is not behind the streams that break.
+        let goodbye = async {
+            if let Some(why) = told {
+                self.say_goodbye(why, &mut writer).await;
+            }
+        };
+        tokio::join!(goodbye, tasks.shutdown());
         writer.abort();
         result
     }
@@ -1727,8 +1741,8 @@ impl Session {
 
 /// Tells a stream's connections that the stream has started.
 async fn admit_all(mut conns: Vec<Conn>) -> Result<Vec<Conn>> {
-    for Conn { w, .. } in &mut conns {
-        async { w.write_u8(ADMITTED).await.and(w.flush().await) }
+    for conn in &mut conns {
+        async { conn.write_u8(ADMITTED).await.and(conn.flush().await) }
             .await
             .context("admitting a stream connection")?;
     }

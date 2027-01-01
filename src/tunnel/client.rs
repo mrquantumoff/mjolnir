@@ -90,7 +90,7 @@ impl ClientConfig {
     /// config.remote = vec!["127.0.0.1:20000:127.0.0.1:4000".parse()?];
     /// config.events = Events::new(|event| match event {
     ///     Event::Disconnected { retry_in, .. } => println!("again in {retry_in:?}"),
-    ///     Event::Reconnected => println!("back"),
+    ///     Event::Reconnected { .. } => println!("back"),
     ///     _ => {}
     /// });
     /// let client = TunnelClient::connect(config).await?;
@@ -302,6 +302,9 @@ type Outcome = Result<i32, String>;
 /// How long the server's reason for refusing a stream may take to arrive
 /// after its connections were closed.
 const REASON_WAIT: Duration = Duration::from_secs(2);
+/// How long to wait, after a stream broke, for the server to say that the
+/// whole session is over.
+const ENDED_WAIT: Duration = Duration::from_millis(500);
 
 impl TunnelClient {
     /// Connects, authenticates, asks the server for every `-R` listener,
@@ -393,7 +396,9 @@ impl TunnelClient {
                     }
                 }
             };
-            cfg.events.tell(Event::Reconnected);
+            cfg.events.tell(Event::Reconnected {
+                remote_addrs: session.remote_addrs.clone(),
+            });
         }
         local.acceptors.shutdown().await;
     }
@@ -688,17 +693,11 @@ impl Session {
 
     /// Opens one session over `route`, whatever `cfg.jumps` says.
     async fn open(cfg: &ClientConfig, route: Route) -> Result<Self, Error> {
-        let Conn {
-            r: mut reader,
-            w: mut writer,
-        } = match &route {
-            Route::Tcp(addrs) => connect_any(addrs).await.map(|socket| {
-                prepare_control(&socket);
-                Conn::tcp(socket)
-            }),
-            route => route.dial().await,
+        let conn = route.dial().await.kind(ErrorKind::Unreachable)?;
+        if let Some(socket) = conn.socket() {
+            prepare_control(socket);
         }
-        .kind(ErrorKind::Unreachable)?;
+        let (mut reader, mut writer) = conn.into_halves();
         let handshake = async {
             writer
                 .write_all(&ConnKind::TunnelControl.preamble())
@@ -856,9 +855,32 @@ impl Session {
             }
         }));
         tokio::pin!(work);
+        // Why `work` failed, and until when to wait for a better reason: the
+        // streams of a session that ended break too, and maybe first.
+        let mut failed: Option<(Error, tokio::time::Instant)> = None;
+        // When the server last gave a stream's own reason.
+        let mut closed: Option<Instant> = None;
         let result = loop {
+            let given_up = async {
+                match &failed {
+                    Some((_, until)) => tokio::time::sleep_until(*until).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                done = &mut work => break done,
+                done = &mut work, if failed.is_none() => match done {
+                    Err(e)
+                        if e.kind() == ErrorKind::Stream
+                            && closed.is_none_or(|at| at.elapsed() > ENDED_WAIT) =>
+                    {
+                        failed = Some((e, tokio::time::Instant::now() + ENDED_WAIT));
+                    }
+                    done => break done,
+                },
+                () = given_up => {
+                    let (e, _) = failed.take().expect("only then it gives up");
+                    break Err(e);
+                }
                 msg = in_rx.recv() => {
                     let msg = match msg {
                         Some(Ok(Some(msg))) => msg,
@@ -888,6 +910,10 @@ impl Session {
                                 continue;
                             }
                             shared.say_closed(stream, &message);
+                            if let Some((e, _)) = failed.take() {
+                                break Err(e);
+                            }
+                            closed = Some(Instant::now());
                         }
                         // What the key may do has changed since.
                         TunnelMsg::ListenFailed { id, message } => {
@@ -1195,19 +1221,19 @@ async fn refusal(outcome: &mut oneshot::Receiver<Outcome>) -> Option<anyhow::Err
 async fn open_conn(shared: &Shared, stream: u32, conn: u32) -> Result<Conn> {
     let mut s = shared.route.dial().await?;
     let hello = async {
-        s.w.write_all(&ConnKind::TunnelData.preamble()).await?;
-        s.w.flush().await?;
+        s.write_all(&ConnKind::TunnelData.preamble()).await?;
+        s.flush().await?;
         let mut challenge = [0u8; CHALLENGE_LEN];
-        s.r.read_exact(&mut challenge).await?;
+        s.read_exact(&mut challenge).await?;
         let hello = proto::encode_hello(&shared.keys, &shared.name, &challenge, stream, conn);
-        s.w.write_all(&hello).await?;
-        s.w.flush().await?;
+        s.write_all(&hello).await?;
+        s.flush().await?;
         anyhow::Ok(())
     };
     timeout(HANDSHAKE_DEADLINE, hello)
         .await
         .map_err(|_| anyhow!("the server did not answer a stream connection"))??;
-    let verdict = timeout(ADMIT_WAIT, s.r.read_u8())
+    let verdict = timeout(ADMIT_WAIT, s.read_u8())
         .await
         .map_err(|_| anyhow!("the server did not admit the stream in time"))?;
     match verdict {

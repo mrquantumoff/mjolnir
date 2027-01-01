@@ -14,8 +14,8 @@ use tokio::time::{sleep, timeout};
 use super::proto::{self, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, StreamCrypto, pump};
 use super::{
-    Authorize, ClientConfig, Conn, Permits, Policy, Question, ServerConfig, TunnelClient,
-    TunnelServer,
+    Authorize, ClientConfig, Conn, Event, Events, Origin, Permits, Policy, Question, ServerConfig,
+    TunnelClient, TunnelServer,
 };
 use crate::crypto::{Cipher, Initiator, NOISE_MSG_MAX, SessionKeys};
 use crate::keys::{AuthorizedKey, PrivateKey, PublicKey};
@@ -548,6 +548,62 @@ async fn a_client_that_stops_reading_is_disconnected() {
         "cut off only after {cut_off:?} and {} requests",
         sent.get()
     );
+}
+
+/// A client that gives the server no room for even its first message does not
+/// keep the server from ending the session, or from stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_reads_nothing_at_all_cannot_stay() {
+    for sessions in [0, 1] {
+        let client = PrivateKey::generate();
+        let entries = [AuthorizedKey {
+            key: client.public_key(),
+            options: vec![],
+        }];
+        let policy = Policy::new(&entries, Permits::default()).unwrap();
+        let mut cfg = ServerConfig::new(PrivateKey::generate(), policy);
+        cfg.limits.sessions = sessions;
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        cfg.events = Events::new(move |event| drop(tell.send(event)));
+        let server = TunnelServer::new(cfg);
+        let (pubkey, handle) = (server.public_key(), server.handle());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = stop.clone();
+        let running = tokio::spawn(server.run_until(async move { stopped.notified().await }));
+
+        let (mut t, far) = tokio::io::duplex(16);
+        handle
+            .serve(Conn::new(far), Origin::named("x"))
+            .await
+            .unwrap();
+        t.write_all(&ConnKind::TunnelControl.preamble())
+            .await
+            .unwrap();
+        let (hs, m1) = Initiator::start(&client, &pubkey, PROLOGUE).unwrap();
+        proto::write_noise(&mut t, &m1).await.unwrap();
+        let m2 = proto::read_noise(&mut t, NOISE_MSG_MAX).await.unwrap();
+        let keys = hs.finish(&m2).unwrap();
+        let mut tx = CtrlTx::new(&mut t, &keys, true);
+        tx.send(&TunnelMsg::Hello {
+            cipher: Cipher::Aes256Gcm,
+        })
+        .await
+        .unwrap();
+        if sessions == 1 {
+            let up = timeout(LIMIT, told.recv()).await.unwrap().unwrap();
+            assert!(matches!(up, Event::SessionUp { .. }), "{up:?}");
+            handle.end(&client.public_key());
+            let over = timeout(Duration::from_secs(4), told.recv()).await;
+            let over = over.expect("the session stays").unwrap();
+            assert!(matches!(over, Event::SessionEnded { .. }), "{over:?}");
+        } else {
+            sleep(Duration::from_millis(300)).await;
+        }
+        let stopping = Instant::now();
+        stop.notify_one();
+        timeout(LIMIT, running).await.unwrap().unwrap().unwrap();
+        assert!(stopping.elapsed() < Duration::from_secs(3));
+    }
 }
 
 /// Both ends give up on a control connection whose peer vanished with data

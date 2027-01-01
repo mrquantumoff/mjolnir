@@ -72,12 +72,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ::iroh::RelayMode;
 use ::iroh::endpoint::{
-    IncomingAddr, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, ServerConfig,
-    VarInt, presets,
+    BeforeConnectOutcome, ConnectError, ConnectWithOptsError, EndpointHooks, IncomingAddr,
+    PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, ServerConfig, VarInt, presets,
 };
-use anyhow::Result;
+use ::iroh::{RelayMode, TransportAddr};
+use anyhow::{Result, anyhow};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -102,6 +102,9 @@ pub const ALPN: &[u8] = b"mjolnir/tunnel/2";
 /// and a handshake are a few hundred bytes.
 const STRANGER_WINDOW: u32 = 64 << 10;
 const STRANGER_STREAMS: u32 = 4;
+/// The most streams that a client may have open, whatever the server's limits
+/// come to.
+const MOST_STREAMS: u64 = 1 << 20;
 /// How long a connection is kept that carries no session.
 const UNUSED: Duration = Duration::from_secs(30);
 /// How long the streams of a server that has stopped may take to end.
@@ -117,25 +120,50 @@ pub enum Paths {
     /// otherwise. The other side learns this one's IP addresses. Asks the
     /// router to forward a port, if it does such things.
     Direct,
-    /// Only through a relay. The other side learns no IP address.
+    /// Only through the given relays. The other side learns no IP address.
+    ///
+    /// A server's address names the relay where it is found, which then sees
+    /// the address of whoever connects. So connecting to a server at any
+    /// other relay than the given ones fails.
     RelayOnly,
 }
 
-/// An endpoint for tunnels, to be bound after any further changes. It uses
-/// the given relay servers and nothing else on the internet: unlike iroh's
-/// own presets, none of the public relays, and no lookup of addresses.
+/// An endpoint for tunnels, to be bound after any further changes. It can be
+/// found at the given relay servers. Unlike iroh's own presets, it uses none
+/// of the public relays, and no lookup of addresses. With [`Paths::Direct`],
+/// it also goes through the relay that the address of a server names.
 ///
 /// Its key is a new one unless [`Builder::secret_key`] sets one. For relays
-/// that want a token, use [`Builder::relay_mode`].
+/// that want a token, give their URLs here too, and then use
+/// [`Builder::relay_mode`].
 pub fn endpoint(relays: impl IntoIterator<Item = RelayUrl>, paths: Paths) -> Builder {
+    let relays: Vec<_> = relays.into_iter().collect();
     let builder = Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
-        .relay_mode(RelayMode::custom(relays));
+        .relay_mode(RelayMode::custom(relays.iter().cloned()));
     match paths {
         Paths::Direct => builder,
         Paths::RelayOnly => builder
             .clear_ip_transports()
-            .portmapper_config(PortmapperConfig::Disabled),
+            .portmapper_config(PortmapperConfig::Disabled)
+            .hooks(OnlyThrough(relays)),
+    }
+}
+
+/// Keeps an endpoint from connecting through any other relay.
+#[derive(Debug)]
+struct OnlyThrough(Vec<RelayUrl>);
+
+impl EndpointHooks for OnlyThrough {
+    async fn before_connect<'a>(
+        &'a self,
+        remote: &'a EndpointAddr,
+        _: &'a [u8],
+    ) -> BeforeConnectOutcome {
+        match remote.relay_urls().all(|relay| self.0.contains(relay)) {
+            true => BeforeConnectOutcome::Accept,
+            false => BeforeConnectOutcome::Reject,
+        }
     }
 }
 
@@ -184,7 +212,16 @@ impl IrohDialer {
             return Ok(connection);
         }
         let connecting = self.0.endpoint.connect(self.0.server.clone(), ALPN);
-        let connection = connecting.await?;
+        let connection = connecting.await.map_err(|e| match e {
+            ConnectError::Connect {
+                source: ConnectWithOptsError::LocallyRejected { .. },
+                ..
+            } => anyhow!(
+                "a hook of the endpoint refused it, as it does for a relay-only \
+                 endpoint when the server is at a relay that was not given"
+            ),
+            e => e.into(),
+        })?;
         *self.0.connection.lock().unwrap() = Some(connection.clone());
         Ok(connection)
     }
@@ -223,7 +260,16 @@ pub async fn serve(endpoint: Endpoint, server: ServerHandle) {
                 None => break,
             },
         };
-        let place = Place::take(&waiting, source(&incoming.remote_addr()));
+        let source = source(&incoming.remote_addr());
+        // A forged address would take a place for the whole handshake.
+        if matches!(source, Source::Ip(_))
+            && !incoming.remote_addr_validated()
+            && waiting.lock().unwrap().crowded()
+        {
+            let _ = incoming.retry();
+            continue;
+        }
+        let place = Place::take(&waiting, source.clone());
         let (config, server) = (config.clone(), server.clone());
         connections.spawn(async move {
             let deadline = Instant::now() + HANDSHAKE_DEADLINE;
@@ -237,7 +283,7 @@ pub async fn serve(endpoint: Endpoint, server: ServerHandle) {
                 () = server.gone() => return,
             };
             if let Ok(Ok(connection)) = connection {
-                carry(connection, &server, Some(place), deadline).await;
+                carry(connection, &server, source, Some(place), deadline).await;
             }
         });
     }
@@ -253,7 +299,15 @@ pub async fn serve(endpoint: Endpoint, server: ServerHandle) {
 /// transport configuration.
 pub async fn serve_connection(connection: Connection, server: &ServerHandle) {
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
-    carry(connection, server, None, deadline).await;
+    let direct = connection
+        .paths()
+        .iter()
+        .find_map(|path| match path.remote_addr() {
+            TransportAddr::Ip(addr) => Some(Source::Ip(addr.ip())),
+            _ => None,
+        });
+    let source = direct.unwrap_or_else(relayed);
+    carry(connection, server, source, None, deadline).await;
 }
 
 /// For connections whose peer has not authenticated yet.
@@ -275,8 +329,12 @@ fn stranger_config(endpoint: &Endpoint) -> ServerConfig {
 fn source(addr: &IncomingAddr) -> Source {
     match addr {
         IncomingAddr::Ip(addr) => Source::Ip(addr.ip()),
-        _ => Source::Named("relay".into()),
+        _ => relayed(),
     }
+}
+
+fn relayed() -> Source {
+    Source::Named("relay".into())
 }
 
 /// A connection's place among those that have not authenticated.
@@ -347,10 +405,12 @@ impl Drop for Counted {
 async fn carry(
     connection: Connection,
     server: &ServerHandle,
+    source: Source,
     mut place: Option<Place>,
     deadline: Instant,
 ) {
     let from = Origin::named(connection.remote_id().to_string());
+    let known = Source::Known(connection.stable_id());
     let streams = Arc::new(Streams::default());
     let mut stranger = true;
     // Until when it may go on without a session.
@@ -375,15 +435,15 @@ async fn carry(
                 // One stream that is not read must not hold up the others, so
                 // each has its own window and there is none over all of them.
                 connection.set_receive_window(VarInt::MAX);
-                let most = server.most_connections();
-                connection.set_max_concurrent_bi_streams(most.try_into().unwrap_or(VarInt::MAX));
+                let most = server.most_connections().min(MOST_STREAMS) as u32;
+                connection.set_max_concurrent_bi_streams(most.into());
                 continue;
             }
             _ = tick.tick() => {
                 let now = Instant::now();
                 if streams.admitted.load(SeqCst) > 0 {
                     until = now + UNUSED;
-                } else if now >= until {
+                } else if now >= until && (stranger || streams.open.load(SeqCst) == 0) {
                     return connection.close(0u32.into(), b"no session");
                 }
                 continue;
@@ -400,8 +460,10 @@ async fn carry(
         };
         let conn = Conn::from_halves(reader, Writer::new(writer, counted.clone()));
         let admitted = move || counted.admit();
+        // Strangers cannot push out the streams of who is no longer one.
+        let source = if stranger { &source } else { &known };
         if server
-            .serve_telling(conn, from.clone(), admitted)
+            .serve_telling(conn, from.clone(), source.clone(), admitted)
             .await
             .is_err()
         {

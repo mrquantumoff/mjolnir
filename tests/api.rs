@@ -242,6 +242,7 @@ async fn a_client_with_its_own_dialer_reconnects() {
     let (tell, mut told) = mpsc::unbounded_channel();
     let mut cfg = config(&pipes, &key, server_key.public_key());
     cfg.local = vec![format!("127.0.0.1:0:{echo}").parse().unwrap()];
+    cfg.remote = vec![format!("127.0.0.1:0:{echo}").parse().unwrap()];
     cfg.events = Events::new(move |event| drop(tell.send(event)));
     let client = TunnelClient::connect(cfg).await.unwrap();
     let addr = client.local_addrs()[0];
@@ -267,7 +268,13 @@ async fn a_client_with_its_own_dialer_reconnects() {
     let second = TunnelServer::new(ServerConfig::new(server_key, Only::new(&key)));
     *pipes.server.lock().unwrap() = second.handle();
     tokio::spawn(second.run());
-    while !matches!(next(&mut told).await, Event::Reconnected) {}
+    let remote_addrs = loop {
+        if let Event::Reconnected { remote_addrs, .. } = next(&mut told).await {
+            break remote_addrs;
+        }
+    };
+    let back = remote_addrs[0].parse().unwrap();
+    assert_eq!(round_trip(back, b"back").await.unwrap(), b"back");
     assert_eq!(round_trip(addr, b"two").await.unwrap(), b"two");
     running.abort();
 }
@@ -359,6 +366,49 @@ async fn errors_say_what_they_are_about() {
     let first = TunnelClient::connect(base()).await.unwrap();
     assert_eq!(fails(base()).await.kind(), ErrorKind::Refused);
     drop(first);
+}
+
+/// What carries a single stream reports the end of its session as that, with
+/// the server's reason, and a failure of the stream alone as another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carried_stream_tells_an_ended_session_from_a_failed_stream() {
+    let key = PrivateKey::generate();
+    let server = TunnelServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerConfig::new(PrivateKey::generate(), Only::new(&key)),
+    )
+    .await
+    .unwrap();
+    let (addr, public, handle) = (
+        server.local_addr().unwrap().to_string(),
+        server.public_key(),
+        server.handle(),
+    );
+    tokio::spawn(server.run());
+    let echo = echo().await;
+    for conns in [1, 4] {
+        let mut cfg = ClientConfig::new(addr.clone(), key.clone(), public);
+        cfg.conns = conns;
+        let client = TunnelClient::connect(cfg.clone()).await.unwrap();
+        let (mut near, far) = tokio::io::duplex(1 << 16);
+        let (input, output) = tokio::io::split(far);
+        let target = echo.to_string().parse().unwrap();
+        let carrying = tokio::spawn(client.carry(target, input, output));
+        near.write_all(b"hello").await.unwrap();
+        let mut back = [0; 5];
+        near.read_exact(&mut back).await.unwrap();
+        handle.end(&key.public_key());
+        let ended = timeout(LIMIT, carrying).await.unwrap().unwrap();
+        let error = ended.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Ended, "{error:#}");
+        assert!(format!("{error:#}").contains("ended this session"));
+
+        let client = TunnelClient::connect(cfg).await.unwrap();
+        let target = "127.0.0.1:1".parse().unwrap();
+        let refused = client.carry(target, tokio::io::empty(), tokio::io::sink());
+        let error = timeout(LIMIT, refused).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Stream, "{error:#}");
+    }
 }
 
 #[tokio::test]

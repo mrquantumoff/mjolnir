@@ -62,7 +62,7 @@ async fn direct(key: Option<SecretKey>, port: u16) -> Endpoint {
 }
 
 async fn relayed(relay: &RelayMap) -> Endpoint {
-    let endpoint = endpoint([], Paths::RelayOnly)
+    let endpoint = endpoint(relay.urls::<Vec<_>>(), Paths::RelayOnly)
         .relay_mode(RelayMode::Custom(relay.clone()))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
         .bind()
@@ -76,6 +76,8 @@ fn serve(endpoint: Endpoint, key: PrivateKey, client: &PrivateKey) -> Server {
     let (tell, events) = mpsc::unbounded_channel();
     let mut cfg = ServerConfig::new(key, Only(client.public_key()));
     cfg.events = Events::new(move |event| drop(tell.send(event)));
+    // More streams than QUIC can count.
+    cfg.limits.sessions_per_key = usize::MAX;
     let server = TunnelServer::new(cfg);
     let (key, handle) = (server.public_key(), server.handle());
     let stop = Arc::new(Notify::new());
@@ -239,6 +241,26 @@ async fn each_side_hides_its_own_address() {
     there.close().await;
 }
 
+/// The address of a server cannot make a relay-only client show itself to
+/// somebody else's relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_was_not_given_is_not_used() {
+    let (relay, _, _running) = run_relay_server().await.unwrap();
+    let (other, elsewhere, _running) = run_relay_server().await.unwrap();
+    let (here, there) = (relayed(&relay).await, relayed(&other).await);
+    let key = PrivateKey::generate();
+    let server = serve(there.clone(), PrivateKey::generate(), &key);
+    let at = there.addr();
+    assert!(at.relay_urls().eq([&elsewhere]));
+    let dialer = IrohDialer::new(here.clone(), at);
+    let connecting = TunnelClient::connect(config(&key, &server, &dialer));
+    let error = timeout(LIMIT, connecting).await.unwrap().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unreachable);
+    assert!(format!("{error:#}").contains("relay that was not given"));
+    here.close().await;
+    there.close().await;
+}
+
 /// The server comes back under the same address, and the client's ports work
 /// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -272,7 +294,7 @@ async fn a_client_reconnects() {
     // The QUIC connection alone is lost.
     let lost = dialer.connection().unwrap();
     lost.close(0u32.into(), b"");
-    while !matches!(next(&mut told).await, Event::Reconnected) {}
+    while !matches!(next(&mut told).await, Event::Reconnected { .. }) {}
     assert_eq!(round_trip(port, b"two").await.unwrap(), b"two");
 
     // The server stops, and says so right away.
@@ -290,7 +312,7 @@ async fn a_client_reconnects() {
         server_key.clone(),
         &key,
     );
-    while !matches!(next(&mut told).await, Event::Reconnected) {}
+    while !matches!(next(&mut told).await, Event::Reconnected { .. }) {}
     assert_eq!(round_trip(port, b"three").await.unwrap(), b"three");
     running.abort();
     here.close().await;
@@ -371,6 +393,46 @@ async fn who_does_not_authenticate_gets_little_and_not_for_long() {
     server.handle.end(&key.public_key());
     let ended = timeout(LIMIT, running).await.unwrap().unwrap();
     assert_eq!(ended.unwrap_err().kind(), ErrorKind::Ended);
+}
+
+/// A client that is in keeps its streams, however many strangers have some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_do_not_push_out_the_streams_of_a_client() {
+    let (key, echo) = (PrivateKey::generate(), echo().await);
+    let server = serve(direct(None, 0).await, PrivateKey::generate(), &key);
+    let dialer = IrohDialer::new(direct(None, 0).await, server.endpoint.addr());
+    let mut cfg = config(&key, &server, &dialer);
+    cfg.local = vec![format!("127.0.0.1:0:{echo}").parse().unwrap()];
+    let client = TunnelClient::connect(cfg).await.unwrap();
+    let port = client.local_addrs()[0];
+    let _running = tokio::spawn(client.run());
+    assert_eq!(round_trip(port, b"one").await.unwrap(), b"one");
+
+    let mut strangers = Vec::new();
+    for _ in 0..256 {
+        strangers.push(direct(None, 0).await);
+    }
+    let (mut w, mut r) = dialer.connection().unwrap().open_bi().await.unwrap();
+    w.write_all(b"M").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let opened = Instant::now();
+    let mut flood = Vec::new();
+    for stranger in &strangers {
+        let stranger = stranger
+            .connect(server.endpoint.addr(), ALPN)
+            .await
+            .unwrap();
+        let (mut w, r) = stranger.open_bi().await.unwrap();
+        w.write_all(b"M").await.unwrap();
+        flood.push((stranger, w, r));
+    }
+    let end = timeout(Duration::from_secs(1), r.read(&mut [0; 1])).await;
+    assert!(
+        opened.elapsed() < Duration::from_secs(9),
+        "too slow to tell"
+    );
+    assert!(end.is_err(), "the client's stream was closed: {end:?}");
+    assert_eq!(round_trip(port, b"two").await.unwrap(), b"two");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -11,6 +11,8 @@ use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use super::prepare;
+
 /// A connection between a tunnel client and a server: any two-way stream of
 /// bytes that arrive whole and in order.
 ///
@@ -20,17 +22,26 @@ use tokio::net::TcpStream;
 /// - Shutting down the writer ends that direction alone. What was written
 ///   before still arrives, and then the peer reads an end of stream.
 /// - Once the peer is gone, reads and writes fail within a minute or so.
-///   mjolnir sends nothing on an idle session and has no timeout for one. TCP
-///   connections have keepalive for this.
+///   mjolnir sends nothing on an idle session and has no timeout for one.
+///   [`Conn::tcp`] turns on TCP keepalive for this; nothing is set on a socket
+///   inside of a stream given to [`Conn::new`].
 /// - A connection that broke is an error to the reader, not an end of stream.
 /// - Writes wait once a bounded amount is on its way. Otherwise what a slow
 ///   peer does not read piles up in memory.
-pub struct Conn {
-    pub(super) r: Box<dyn AsyncRead + Unpin + Send>,
-    pub(super) w: Box<dyn AsyncWrite + Unpin + Send>,
+pub struct Conn(Carrier);
+
+enum Carrier {
+    /// Kept whole until it is used: which options suit a socket depends on
+    /// what for.
+    Tcp(TcpStream),
+    Halves(Reader, Writer),
 }
 
+pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
+pub(super) type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
 impl Conn {
+    /// For a [`TcpStream`], use [`Conn::tcp`].
     pub fn new(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let (r, w) = tokio::io::split(stream);
         Conn::from_halves(r, w)
@@ -40,16 +51,37 @@ impl Conn {
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
-        Conn {
-            r: Box::new(reader),
-            w: Box::new(writer),
+        Conn(Carrier::Halves(Box::new(reader), Box::new(writer)))
+    }
+
+    /// Sets the options that mjolnir's own connections have: no delay of
+    /// small packets, and keepalive.
+    pub fn tcp(socket: TcpStream) -> Self {
+        prepare(&socket);
+        Conn(Carrier::Tcp(socket))
+    }
+
+    pub(super) fn socket(&self) -> Option<&TcpStream> {
+        match &self.0 {
+            Carrier::Tcp(socket) => Some(socket),
+            Carrier::Halves(..) => None,
         }
     }
 
-    pub(super) fn tcp(socket: TcpStream) -> Self {
-        let _ = socket.set_nodelay(true);
-        let (r, w) = socket.into_split();
-        Conn::from_halves(r, w)
+    pub(super) fn into_halves(self) -> (Reader, Writer) {
+        match self.0 {
+            Carrier::Tcp(socket) => {
+                let (r, w) = socket.into_split();
+                (Box::new(r), Box::new(w))
+            }
+            Carrier::Halves(r, w) => (r, w),
+        }
+    }
+}
+
+impl From<TcpStream> for Conn {
+    fn from(socket: TcpStream) -> Self {
+        Conn::tcp(socket)
     }
 }
 
@@ -59,49 +91,42 @@ impl fmt::Debug for Conn {
     }
 }
 
-/// A connection the server has taken, until it has said what it is for:
-/// which options suit a socket depends on that.
-pub(super) enum Accepted {
-    Tcp(TcpStream),
-    Other(Conn),
-}
-
-impl AsyncRead for Accepted {
+impl AsyncRead for Conn {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Accepted::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            Accepted::Other(c) => Pin::new(&mut c.r).poll_read(cx, buf),
+        match &mut self.get_mut().0 {
+            Carrier::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Carrier::Halves(r, _) => Pin::new(r).poll_read(cx, buf),
         }
     }
 }
 
-impl AsyncWrite for Accepted {
+impl AsyncWrite for Conn {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Accepted::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            Accepted::Other(c) => Pin::new(&mut c.w).poll_write(cx, buf),
+        match &mut self.get_mut().0 {
+            Carrier::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Carrier::Halves(_, w) => Pin::new(w).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Accepted::Tcp(s) => Pin::new(s).poll_flush(cx),
-            Accepted::Other(c) => Pin::new(&mut c.w).poll_flush(cx),
+        match &mut self.get_mut().0 {
+            Carrier::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Carrier::Halves(_, w) => Pin::new(w).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Accepted::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            Accepted::Other(c) => Pin::new(&mut c.w).poll_shutdown(cx),
+        match &mut self.get_mut().0 {
+            Carrier::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Carrier::Halves(_, w) => Pin::new(w).poll_shutdown(cx),
         }
     }
 }
@@ -114,7 +139,8 @@ pub enum Origin {
     Addr(SocketAddr),
     /// What a program calls the peer of a [`Conn`] that it hands over. When
     /// too many connections are in their handshake, the server closes one of
-    /// the origin that has the most, so each peer needs a name of its own.
+    /// the origin that has the most. So give each peer a name of its own, and
+    /// one that it cannot change at will, such as its IP address.
     Named(Arc<str>),
 }
 
@@ -151,6 +177,9 @@ impl fmt::Display for Origin {
 pub(super) enum Source {
     Ip(IpAddr),
     Named(Arc<str>),
+    /// A connection whose peer has authenticated on it before, by its id.
+    #[cfg(feature = "iroh")]
+    Known(usize),
 }
 
 /// Makes a client's connections to a server.
@@ -173,7 +202,7 @@ pub(super) enum Source {
 ///         let stream = TcpStream::connect(&self.0).await?;
 ///         // ... `CONNECT {addr}`
 /// #       let _ = addr;
-///         Ok(Conn::new(stream))
+///         Ok(Conn::tcp(stream))
 ///     }
 /// }
 ///

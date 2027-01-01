@@ -54,8 +54,12 @@ pub enum Event {
         error: String,
         retry_in: Duration,
     },
-    /// Client: a new session is up, with all its forwards.
-    Reconnected,
+    /// Client: a new session is up, with all its forwards. Where the server
+    /// listens for them may have changed: `remote_addrs` is what
+    /// [`TunnelClient::remote_addrs`](super::TunnelClient::remote_addrs) was
+    /// for the first session.
+    #[non_exhaustive]
+    Reconnected { remote_addrs: Vec<String> },
     /// Client: the server stopped listening for the `-R` forward `id`,
     /// counted from 0 in the order given. The rest of the session goes on.
     #[non_exhaustive]
@@ -122,7 +126,7 @@ impl fmt::Display for Event {
             } => {
                 write!(f, "reconnecting failed: {error}; retrying in {retry_in:?}")
             }
-            Event::Reconnected => f.write_str("tunnel up again"),
+            Event::Reconnected { .. } => f.write_str("tunnel up again"),
             Event::ListenerEnded { id, error } => {
                 write!(f, "-R forward {id} ended: the server said: {error}")
             }

@@ -298,7 +298,7 @@ where
         .zip(crypto.recv)
         .enumerate()
     {
-        let Conn { r, w } = conn;
+        let (r, w) = conn.into_halves();
         tasks.spawn(write_conn(
             w,
             rx.clone(),
