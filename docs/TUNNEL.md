@@ -300,6 +300,31 @@ server only ever reports a connection on a listener the client asked for,
 and the client connects to the target it configured itself; the server
 never names a destination, so it cannot steer the client anywhere.
 
+## In another program
+
+`mjolnir::tunnel` is the library behind these commands. The documentation
+of its items has examples (`cargo doc --open`). Beyond what the commands
+do, a program can:
+
+- decide who may come in, and do what, while the server runs. It implements
+  `Authorize`, which the server asks in the handshake before it answers the
+  client. `Questions` sets how many questions are open at once, how long
+  one may take, and how long answers are remembered. A client that is
+  refused sees what it would see from a fixed list.
+- take that back. The server asks about live sessions again at an interval,
+  or when told to through a `ServerHandle`, which can also end every session
+  of a key. Streams and listeners that the new permits do not cover end, and
+  the rest goes on. If asking fails, sessions go on for `Questions::grace`,
+  and nobody new gets in.
+- set the server's `Limits`, among them a byte rate for each session. Each
+  direction has the whole rate, and a key can have its own. What is over
+  the rate waits, so TCP slows the sender down and nothing is lost.
+- receive what the commands log as `Event`s. Without that, the library
+  prints nothing.
+
+Dropping the future of a running server or client ends its sessions and
+resets the connections they carried.
+
 ## Protocol
 
 Tunnels reuse the building blocks of [PROTOCOL.md](PROTOCOL.md): the
@@ -392,6 +417,13 @@ which lets the server tell a stream that is still to come from one that
 is over, and keeps an id, and so its keys and frame counters, from being
 used twice. A session that has used all 2^31 server ids takes no further
 `-R` connections; a new session starts the ids afresh.
+
+A server inside [another program](#in-another-program) may change what a
+key is permitted while its session is up. A stream that is no longer
+covered ends, and the server sends `Close` for it. A listener that is no
+longer covered ends with its streams, and the server sends `ListenFailed`
+for it, on which mjolnir 0.6 and older end their session. A key that is no
+longer authorized gets `Error`, and its session ends.
 
 ### Shells
 
@@ -514,6 +546,10 @@ stream carries over to a client's next session: stream ids start again
 at 1, under the new session's keys.
 
 ### Limits
+
+These are the limits of `mjolnir tunnel-server`. A program that runs the
+server itself can set others for the sessions, and for the streams and
+stream connections of one session.
 
 | Limit | Value |
 |---|---|
