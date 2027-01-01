@@ -87,10 +87,10 @@ while no session is up they reset every connection at once.
 
 A client that loses the network without closing its session leaves that
 session on the server, with its `-R` listeners and one of the key's 8
-session places, until TCP gives up on it, about a minute later. (On systems other than
-Linux it can take longer if something was on its way to the client.)
-Until then, a reconnect can fail with the `-R` port in use or the key's
-session limit reached, and the client keeps retrying.
+session places, until TCP gives up on it, about a minute later. (On systems
+other than Linux it can take longer if something was on its way to the
+client.) Until then, a reconnect can fail with the `-R` port in use or the
+key's session limit reached, and the client keeps retrying.
 
 `mjolnir tunnel-server` accepts clients:
 
@@ -315,8 +315,9 @@ do, a program can:
 - take that back. The server asks about live sessions again at an interval,
   or when told to through a `ServerHandle`, which can also end every session
   of a key. Streams and listeners that the new permits do not cover end, and
-  the rest goes on. If asking fails, sessions go on for `Questions::grace`,
-  and nobody new gets in.
+  the rest goes on. An answer that a key may not come in ends all of its
+  sessions, whoever it was for. If asking fails, sessions go on for
+  `Questions::grace`, and nobody new gets in.
 - set the server's `Limits`, among them a byte rate for each session. Each
   direction has the whole rate, and a key can have its own. What is over
   the rate waits, so TCP slows the sender down and nothing is lost.

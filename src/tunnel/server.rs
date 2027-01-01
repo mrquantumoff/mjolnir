@@ -18,7 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::authorize::{Asker, Authorize, Authorizer, Questions};
+use super::authorize::{Asker, Authorize, Authorizer, Live, Questions};
 use super::conn::Conn;
 #[cfg(unix)]
 use super::cover::Cover;
@@ -135,6 +135,8 @@ const CTRL_SEND_BUF: usize = 16 << 10;
 /// and the client has closed the session.
 #[cfg(unix)]
 const LAST_BYTES: Duration = Duration::from_secs(1);
+/// Why a session ends when its key is taken out.
+const NOT_AUTHORIZED: &str = "this key is no longer authorized";
 /// Longest host name in `Open` and `Listen`, the DNS limit.
 pub(crate) const MAX_HOST_LEN: usize = 255;
 
@@ -150,8 +152,6 @@ struct Shared {
     limits: Limits,
     events: Events,
     verbose: bool,
-    /// Every key that is being asked about or has a session.
-    lives: Mutex<HashMap<u64, Arc<Live>>>,
     next_live: AtomicU64,
     /// Live sessions by route, for stream connections to find theirs.
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
@@ -175,16 +175,6 @@ enum Stop {
     Now,
 }
 
-/// A client key from the moment the server asks about it to the end of its
-/// session, for a [`ServerHandle`] to reach.
-struct Live {
-    key: PublicKey,
-    /// Signalled to ask again. Kept until the session is there to hear it.
-    recheck: Notify,
-    /// Signalled to end the session, likewise.
-    end: Notify,
-}
-
 /// A [`Live`]'s place among the server's, freed when dropped.
 struct LivePlace {
     shared: Arc<Shared>,
@@ -194,7 +184,7 @@ struct LivePlace {
 
 impl Drop for LivePlace {
     fn drop(&mut self) {
-        self.shared.lives.lock().unwrap().remove(&self.id);
+        self.shared.asker.lives.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -231,7 +221,7 @@ impl ServerHandle {
         };
         // First, so that who is not among the lives yet will ask anew.
         shared.asker.forget(key);
-        for live in shared.lives.lock().unwrap().values() {
+        for live in shared.asker.lives.lock().unwrap().values() {
             if key.is_none_or(|key| live.key == *key) {
                 tell(live);
             }
@@ -262,12 +252,8 @@ impl Drop for SessionPlace {
 impl Shared {
     fn live(self: &Arc<Self>, key: PublicKey) -> LivePlace {
         let id = self.next_live.fetch_add(1, Relaxed);
-        let live = Arc::new(Live {
-            key,
-            recheck: Notify::new(),
-            end: Notify::new(),
-        });
-        self.lives.lock().unwrap().insert(id, live.clone());
+        let live = Arc::new(Live::new(key));
+        self.asker.lives.lock().unwrap().insert(id, live.clone());
         LivePlace {
             shared: self.clone(),
             id,
@@ -393,7 +379,6 @@ impl TunnelServer {
                 limits: cfg.limits,
                 events: cfg.events,
                 verbose: cfg.verbose,
-                lives: Mutex::new(HashMap::new()),
                 next_live: AtomicU64::new(0),
                 sessions: Mutex::new(HashMap::new()),
                 pending: Mutex::new(Pending::default()),
@@ -565,7 +550,7 @@ async fn admit(
                 shared.events.tell(Event::Refused { from, key, why });
                 Ok(None)
             };
-            let (permits, asked) = match shared.asker.stranger(key).await {
+            let (permits, asked) = match shared.asker.stranger(&live.live).await {
                 Ok(answer) => match answer.permits {
                     Some(permits) => (permits, answer.asked),
                     None => return refused(Refusal::NotAuthorized),
@@ -904,12 +889,18 @@ impl Session {
 
     /// Asks about the session's key again, when it is time and when a
     /// [`ServerHandle`] says so, and applies what it may do now. Returns
-    /// once the session has to end, with the reason. `asked` is when the
+    /// once the session has to end, with the reason, which may be the answer
+    /// to somebody else's question about the key. `asked` is when the
     /// answer it started with was asked for.
     async fn watch_over(&self, asker: &Asker, live: &Live, asked: Instant) -> String {
         let ended = async {
             live.end.notified().await;
             "the server ended this session".into()
+        };
+        let refused = async {
+            // The guard `wait_for` returns is not `Send`; drop it here.
+            drop(live.refused.subscribe().wait_for(|&refused| refused).await);
+            NOT_AUTHORIZED.into()
         };
         let asking = async {
             let mut failing = None;
@@ -925,10 +916,10 @@ impl Session {
                     () = due => {}
                     () = live.recheck.notified() => {}
                 }
-                match asker.live(self.peer).await {
+                match asker.live(live).await {
                     Ok(answer) => {
                         let Some(permits) = answer.permits else {
-                            return "this key is no longer authorized".into();
+                            return NOT_AUTHORIZED.into();
                         };
                         self.permit(permits);
                         failing = None;
@@ -952,6 +943,7 @@ impl Session {
         };
         tokio::select! {
             why = ended => why,
+            why = refused => why,
             why = asking => why,
         }
     }

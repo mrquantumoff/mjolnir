@@ -1128,6 +1128,60 @@ async fn a_recheck_reaches_a_handshake_that_is_under_way() {
     }
 }
 
+/// Nobody asks about live sessions here, so only the answer to a handshake
+/// can end them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_handshake_ends_the_keys_other_sessions() {
+    let echo = echo_server().await;
+    let server = asking(|_| ()).await;
+    let (guest, other) = (server.setup.client_key.clone(), PrivateKey::generate());
+    let mut running = Vec::new();
+    for key in [&guest, &guest, &other] {
+        server.guests.set(key, permits(&["127.0.0.1:*"], &[]));
+        let client = TunnelClient::connect(ClientConfig {
+            key: key.clone(),
+            ..client_cfg(&server.setup, 1, &[to(echo)], &[])
+        });
+        let client = client.await.unwrap();
+        let local = client.local_addrs()[0];
+        let run = tokio::spawn(client.run());
+        running.push((talking(local).await, run));
+    }
+    let (mut bystander, _run) = running.pop().unwrap();
+    server.guests.remove(&guest);
+    connect_error(client_cfg(&server.setup, 1, &[], &[])).await;
+    for (stream, run) in running {
+        expect_reset(stream).await;
+        let ended = timeout(LIMIT, run).await.unwrap().unwrap().unwrap_err();
+        assert!(
+            ended.to_string().contains("no longer authorized"),
+            "{ended}"
+        );
+    }
+    expect_echo(&mut bystander).await;
+}
+
+/// A yes that was looked up before the key was taken out, and comes after
+/// somebody was told no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_yes_does_not_outdo_a_no() {
+    for keep in [Duration::ZERO, Duration::from_secs(60)] {
+        let server = asking(|cfg| cfg.questions.keep_allowed = keep).await;
+        let guest = server.setup.client_key.clone();
+        server.guests.set(&guest, Permits::default());
+        *server.guests.slow.lock().unwrap() = Duration::from_millis(1000);
+        let cfg = client_cfg(&server.setup, 1, &[], &[]);
+        let connecting = tokio::spawn(connect_error(cfg.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.guests.remove(&guest);
+        *server.guests.slow.lock().unwrap() = Duration::ZERO;
+        connect_error(cfg.clone()).await;
+        let late = timeout(LIMIT, connecting).await.unwrap().unwrap();
+        assert!(late.contains("rejected the handshake"), "{late}");
+        connect_error(cfg).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permits_that_shrink_end_only_what_they_no_longer_cover() {
     let (kept, lost) = (echo_server().await, echo_server().await);

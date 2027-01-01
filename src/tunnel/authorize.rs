@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{Instant, timeout};
 
 use super::spec::{Permits, Policy};
@@ -209,6 +209,30 @@ pub(super) struct Answer {
     pub asked: Instant,
 }
 
+/// A client key from the moment the server asks about it to the end of its
+/// session, for a [`ServerHandle`](super::ServerHandle) and a refusal to
+/// reach.
+pub(super) struct Live {
+    pub key: PublicKey,
+    /// Signalled to ask again. Kept until the session is there to hear it.
+    pub recheck: Notify,
+    /// Signalled to end the session, likewise.
+    pub end: Notify,
+    /// Becomes true when any question about the key is answered with no.
+    pub refused: watch::Sender<bool>,
+}
+
+impl Live {
+    pub fn new(key: PublicKey) -> Self {
+        Live {
+            key,
+            recheck: Notify::new(),
+            end: Notify::new(),
+            refused: watch::Sender::new(false),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Kept {
     answers: HashMap<PublicKey, Answer>,
@@ -223,6 +247,9 @@ pub(super) struct Asker {
     strangers: Semaphore,
     live: Semaphore,
     kept: Mutex<Kept>,
+    /// Every key that is being asked about or has a session. Locked after
+    /// `kept` where both are.
+    pub lives: Mutex<HashMap<u64, Arc<Live>>>,
 }
 
 impl Asker {
@@ -234,30 +261,31 @@ impl Asker {
             strangers: Semaphore::new(at_once),
             live: Semaphore::new(at_once),
             kept: Mutex::default(),
+            lives: Mutex::default(),
         }
     }
 
     /// About a key that wants in. An answer may be one that was kept.
-    pub async fn stranger(&self, key: PublicKey) -> Result<Answer> {
-        if let Some(answer) = self.kept(&key) {
+    pub async fn stranger(&self, live: &Live) -> Result<Answer> {
+        if let Some(answer) = self.kept(&live.key) {
             return Ok(answer);
         }
         self.within_deadline(async {
             let _turn = self.strangers.acquire().await?;
             // Others with this key may have asked in the meantime.
-            match self.kept(&key) {
+            match self.kept(&live.key) {
                 Some(answer) => Ok(answer),
-                None => self.ask(key).await,
+                None => self.ask(live).await,
             }
         })
         .await
     }
 
     /// About the key of a live session.
-    pub async fn live(&self, key: PublicKey) -> Result<Answer> {
+    pub async fn live(&self, live: &Live) -> Result<Answer> {
         self.within_deadline(async {
             let _turn = self.live.acquire().await?;
-            self.ask(key).await
+            self.ask(live).await
         })
         .await
     }
@@ -269,13 +297,11 @@ impl Asker {
             .map_err(|_| anyhow!("no answer within {deadline:?}"))?
     }
 
-    async fn ask(&self, key: PublicKey) -> Result<Answer> {
+    async fn ask(&self, live: &Live) -> Result<Answer> {
         let forgotten = self.kept.lock().unwrap().forgotten;
         let asked = Instant::now();
-        let permits = self.authorizer.0.permits(key).await?;
-        let answer = Answer { permits, asked };
-        self.keep(key, answer.clone(), forgotten);
-        Ok(answer)
+        let permits = self.authorizer.0.permits(live.key).await?;
+        Ok(self.settle(live, Answer { permits, asked }, forgotten))
     }
 
     fn counts(&self, answer: &Answer) -> bool {
@@ -291,26 +317,45 @@ impl Asker {
         kept.answers.get(key).filter(|a| self.counts(a)).cloned()
     }
 
-    fn keep(&self, key: PublicKey, answer: Answer, forgotten: u64) {
+    /// Makes an answer count for everyone with the key, and returns what it
+    /// comes to for the one who asked. A no takes back every yes that was
+    /// asked for before it came, those still on their way included.
+    fn settle(&self, live: &Live, answer: Answer, forgotten: u64) -> Answer {
+        let key = live.key;
+        // Held throughout, so nobody finds a kept yes after the no was told.
         let mut kept = self.kept.lock().unwrap();
-        let newer = kept
-            .answers
-            .get(&key)
-            .is_some_and(|other| other.asked > answer.asked);
+        let newer = if answer.permits.is_none() {
+            for other in self.lives.lock().unwrap().values() {
+                if other.key == key {
+                    other.refused.send_replace(true);
+                }
+            }
+            kept.answers.remove(&key);
+            false
+        } else if *live.refused.borrow() {
+            return Answer {
+                permits: None,
+                ..answer
+            };
+        } else {
+            let other = kept.answers.get(&key);
+            other.is_some_and(|other| other.asked > answer.asked)
+        };
         if kept.forgotten != forgotten || newer {
-            return;
+            return answer;
         }
         // Whatever it says, it replaces an answer that said otherwise.
         kept.answers.remove(&key);
         if !self.counts(&answer) {
-            return;
+            return answer;
         }
         if kept.answers.len() >= MAX_KEPT {
             kept.answers.retain(|_, answer| self.counts(answer));
         }
         if kept.answers.len() < MAX_KEPT {
-            kept.answers.insert(key, answer);
+            kept.answers.insert(key, answer.clone());
         }
+        answer
     }
 
     /// Drops what was answered about `key`, or about every key.
@@ -376,20 +421,48 @@ mod tests {
         let (friend, stranger) = (key(), key());
         slow.allowed.lock().unwrap().push(friend);
         for _ in 0..3 {
-            assert!(asker.stranger(friend).await.unwrap().permits.is_some());
-            assert!(asker.stranger(stranger).await.unwrap().permits.is_none());
+            assert!(
+                asker
+                    .stranger(&Live::new(friend))
+                    .await
+                    .unwrap()
+                    .permits
+                    .is_some()
+            );
+            assert!(
+                asker
+                    .stranger(&Live::new(stranger))
+                    .await
+                    .unwrap()
+                    .permits
+                    .is_none()
+            );
         }
         assert_eq!(slow.asked.load(Relaxed), 2);
         advance(secs(6)).await;
-        asker.stranger(friend).await.unwrap();
+        asker.stranger(&Live::new(friend)).await.unwrap();
         assert_eq!(slow.asked.load(Relaxed), 2, "an allowed key is kept longer");
-        asker.stranger(stranger).await.unwrap();
+        asker.stranger(&Live::new(stranger)).await.unwrap();
         assert_eq!(slow.asked.load(Relaxed), 3);
         // A question about a live session is a new one, and its answer
         // replaces the kept one.
         slow.allowed.lock().unwrap().clear();
-        assert!(asker.live(friend).await.unwrap().permits.is_none());
-        assert!(asker.stranger(friend).await.unwrap().permits.is_none());
+        assert!(
+            asker
+                .live(&Live::new(friend))
+                .await
+                .unwrap()
+                .permits
+                .is_none()
+        );
+        assert!(
+            asker
+                .stranger(&Live::new(friend))
+                .await
+                .unwrap()
+                .permits
+                .is_none()
+        );
         assert_eq!(slow.asked.load(Relaxed), 4);
     }
 
@@ -403,13 +476,53 @@ mod tests {
         slow.allowed.lock().unwrap().push(friend);
         let early = tokio::spawn({
             let asker = asker.clone();
-            async move { asker.stranger(friend).await }
+            async move { asker.stranger(&Live::new(friend)).await }
         });
         sleep(Duration::from_millis(50)).await;
         slow.allowed.lock().unwrap().clear();
         asker.forget(Some(&friend));
         assert!(early.await.unwrap().unwrap().permits.is_some());
-        assert!(asker.stranger(friend).await.unwrap().permits.is_none());
+        assert!(
+            asker
+                .stranger(&Live::new(friend))
+                .await
+                .unwrap()
+                .permits
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_no_reaches_everyone_with_the_key() {
+        let (slow, asker) = asker(Questions {
+            keep_allowed: secs(15),
+            ..Questions::default()
+        });
+        let (guest, other) = (key(), key());
+        slow.allowed.lock().unwrap().extend([guest, other]);
+        let lives = [guest, guest, guest, other].map(|key| Arc::new(Live::new(key)));
+        for (id, live) in lives.iter().enumerate() {
+            asker.lives.lock().unwrap().insert(id as u64, live.clone());
+        }
+        let [first, second, late, other] = lives;
+        slow.allowed.lock().unwrap().clear();
+        let refusing = tokio::spawn({
+            let asker = asker.clone();
+            async move { asker.live(&first).await }
+        });
+        sleep(Duration::from_millis(50)).await;
+        // Its yes comes after that no, but was asked for before.
+        slow.allowed.lock().unwrap().push(guest);
+        let allowing = tokio::spawn({
+            let asker = asker.clone();
+            async move { asker.stranger(&late).await }
+        });
+        assert!(refusing.await.unwrap().unwrap().permits.is_none());
+        assert!(*second.refused.borrow());
+        assert!(!*other.refused.borrow());
+        assert!(allowing.await.unwrap().unwrap().permits.is_none());
+        // Nor was that yes kept for the next one.
+        assert!(asker.kept(&guest).is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -423,12 +536,12 @@ mod tests {
         let flood: Vec<_> = (0..100)
             .map(|i| {
                 let (asker, key) = (asker.clone(), keys[i / 10]);
-                tokio::spawn(async move { asker.stranger(key).await })
+                tokio::spawn(async move { asker.stranger(&Live::new(key)).await })
             })
             .collect();
         // Live sessions don't queue behind it.
         let asked = Instant::now();
-        asker.live(key()).await.unwrap();
+        asker.live(&Live::new(key())).await.unwrap();
         assert!(asked.elapsed() < Duration::from_millis(150));
         for one in flood {
             assert!(one.await.unwrap().unwrap().permits.is_none());
@@ -451,11 +564,11 @@ mod tests {
         for i in 0..MAX_KEPT as u32 + 10 {
             let mut key = [0; 32];
             key[..4].copy_from_slice(&i.to_be_bytes());
-            asker.keep(PublicKey(key), answer(), 0);
+            asker.settle(&Live::new(PublicKey(key)), answer(), 0);
         }
         assert_eq!(asker.kept.lock().unwrap().answers.len(), MAX_KEPT);
         advance(secs(6)).await;
-        asker.keep(key(), answer(), 0);
+        asker.settle(&Live::new(key()), answer(), 0);
         assert_eq!(asker.kept.lock().unwrap().answers.len(), 1);
     }
 
@@ -469,7 +582,7 @@ mod tests {
         }
         let asker = Asker::new(Authorizer::new(Silent), Questions::default());
         let asked = Instant::now();
-        let err = asker.stranger(key()).await.unwrap_err();
+        let err = asker.stranger(&Live::new(key())).await.unwrap_err();
         assert_eq!(err.to_string(), "no answer within 5s");
         assert_eq!(asked.elapsed(), secs(5));
     }
