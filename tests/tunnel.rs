@@ -21,7 +21,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-const LIMIT: Duration = Duration::from_secs(30);
+/// For what would hang. Debug builds need 50 seconds for some of it on the
+/// Windows runners of CI.
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// A target that echoes each connection's bytes back as they arrive and
 /// half-closes when its input ends. Errors are ignored: a test that ends
@@ -1340,8 +1342,8 @@ async fn a_session_is_held_to_its_rate() {
     let echo = echo_server().await;
     let server = asking(|cfg| {
         cfg.limits.rate = Some(Rate {
-            bytes_per_sec: 1024 * KIB,
-            burst: 256 * KIB,
+            bytes_per_sec: 128 * KIB,
+            burst: 64 * KIB,
         });
     })
     .await;
@@ -1357,7 +1359,7 @@ async fn a_session_is_held_to_its_rate() {
     };
     server.guests.set(&fast, own);
     // At the server's rate, the last would take longer than `LIMIT`.
-    for (key, conns, mib) in [(&guest, 1, 1), (&guest, 3, 1), (&fast, 1, 20)] {
+    for (key, conns, kib) in [(&guest, 1, 160), (&guest, 3, 160), (&fast, 1, 10 << 10)] {
         let client = TunnelClient::connect({
             let mut cfg = client_cfg(&server.setup, conns, &[to(echo)], &[]);
             cfg.key = key.clone();
@@ -1371,7 +1373,7 @@ async fn a_session_is_held_to_its_rate() {
         let streams: Vec<_> = (0..2)
             .map(|i| {
                 tokio::spawn(async move {
-                    let data = pattern(mib << 20, i);
+                    let data = pattern(kib << 10, i);
                     let got = timeout(LIMIT, round_trip(local, &data)).await.unwrap();
                     assert!(got.unwrap() == data, "stream {i} differs");
                 })
@@ -1381,8 +1383,8 @@ async fn a_session_is_held_to_its_rate() {
             stream.await.unwrap();
         }
         let took = started.elapsed();
-        if mib == 1 {
-            // 2 MiB each way, less the burst, at 1 MiB/s.
+        if kib == 160 {
+            // 320 KiB each way, less the burst, at 128 KiB/s.
             assert!(took >= Duration::from_millis(1700), "{took:?}");
         }
         run.abort();
