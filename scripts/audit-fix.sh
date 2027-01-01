@@ -60,6 +60,18 @@ if deny_ok; then
     exit 0
 fi
 
+old="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+re="v${old//./\\.}"
+holds() {
+    grep -q "$2" "$1" || {
+        echo "audit-fix: $1 does not hold v$old where expected, so it cannot be bumped" >&2
+        exit 1
+    }
+}
+holds docs/RELEASING.md "$re\$"
+holds docs/prior-art.md "| $re ("
+holds docs/LIBRARY.md "tag = \"$re\""
+
 advisories="$(flagged)"
 if [ -z "$advisories" ]; then
     echo "audit-fix: cargo deny fails, but not on an advisory:" >&2
@@ -110,18 +122,11 @@ body="$(printf 'cargo deny flagged:\n\n'
         printf '\nThe rest of the lockfile moves to the latest semver-compatible versions.\n')"
 git commit -q -m "$subject" -m "$body" -- Cargo.toml Cargo.lock
 
-old="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
 cargo set-version --bump "$bump"
 new="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-sed -i "s/v${old//./\\.}\$/v$new/" docs/RELEASING.md
-sed -i "s/| v${old//./\\.} ([A-Z][a-z]* [0-9]*) |/| v$new ($(LC_ALL=C date -u '+%b %Y')) |/" docs/prior-art.md
-sed -i "s/tag = \"v${old//./\\.}\"/tag = \"v$new\"/" docs/LIBRARY.md
-for doc in docs/RELEASING.md docs/prior-art.md docs/LIBRARY.md; do
-    if ! grep -q "v$new" "$doc"; then
-        echo "audit-fix: $doc does not hold v$old where expected; bump it by hand" >&2
-        exit 1
-    fi
-done
+sed -i "s/$re\$/v$new/" docs/RELEASING.md
+sed -i "s/| $re ([A-Z][a-z]* [0-9]*) |/| v$new ($(LC_ALL=C date -u '+%b %Y')) |/" docs/prior-art.md
+sed -i "s/tag = \"$re\"/tag = \"v$new\"/" docs/LIBRARY.md
 git commit -q -m "Bump the version to $new" -- \
     Cargo.toml Cargo.lock docs/RELEASING.md docs/prior-art.md docs/LIBRARY.md
 

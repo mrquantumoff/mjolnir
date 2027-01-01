@@ -131,12 +131,13 @@ protocol follows for this are in [TUNNEL.md](TUNNEL.md#versions).
 
 - `TunnelServer::bind` takes the address to listen on, and `ServerConfig` has
   none. `TunnelServer::local_addr` returns an `Option`.
-- `Authorize::permits` takes a `Question`, which holds the key and where the
-  client connects from.
+- `ServerConfig::policy` is gone. `ServerConfig::new` takes the `Policy`, or any
+  other `Authorize`. A policy without any key is no longer an error: such a
+  server lets nobody in.
+- Tunnels no longer log to stderr. Set `events` to `Events::stderr()` for the
+  lines there were, or take them as `Event`s.
 - `TunnelClient` and `TunnelServer` return `tunnel::Error`. `?` turns it into an
   `anyhow::Error` as before.
-- `from` in an `Event` is an `Origin`. Patterns for its variants end in `..`,
-  and `Event::Reconnected` has where the server listens now.
 - A `match` on `Cipher`, `KeyOption`, `Phase` or `Cancelled` needs a `_` arm.
 - Configs, `Permits`, `Limits`, `Questions`, `Backoff` and `ShellRequest` cannot be
   written as struct literals. Start from `new` or `default` and set fields.
