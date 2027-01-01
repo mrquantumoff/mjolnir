@@ -69,12 +69,14 @@ impl FileHasher {
 pub const REJECTED: &str = "the receiver rejected the handshake (this sender's key is not authorized, \
      --peer is not the receiver's public key, or the receiver runs mjolnir 0.4 or older)";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+/// The AEAD that seals what a session carries. The initiator picks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[non_exhaustive]
 pub enum Cipher {
-    #[value(name = "aes256gcm")]
+    #[cfg_attr(feature = "cli", value(name = "aes256gcm"))]
     Aes256Gcm,
-    #[value(name = "chacha20poly1305")]
+    #[cfg_attr(feature = "cli", value(name = "chacha20poly1305"))]
     ChaCha20Poly1305,
 }
 

@@ -73,6 +73,11 @@ jobs:
       # What a distribution package builds: no `update` command.
       - name: Check without the self-update feature
         if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo check --locked --no-default-features --features cli --all-targets
+
+      # What another program builds: no command line.
+      - name: Check the library alone
+        if: matrix.test
         run: cargo check --locked --no-default-features --all-targets
 
       - name: Build

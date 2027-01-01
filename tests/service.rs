@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mjolnir::{Cipher, PrivateKey, Progress, SendConfig};
+use mjolnir::{PrivateKey, Progress, SendConfig};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mjolnir");
 

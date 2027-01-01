@@ -9,7 +9,7 @@
 # 3. A direct dependency still flagged moves to its latest incompatible
 #    version, and the version bump is then minor instead of patch.
 #
-# The tests and the no-self-update build must pass before anything is
+# The tests, the no-self-update build, and the library alone must pass before anything is
 # committed. It exits 0 without changes when the check already passes, and
 # 1 without committing when an advisory remains or a check fails.
 #
@@ -82,7 +82,9 @@ if ! deny_ok; then
     exit 1
 fi
 
-if ! cargo test --locked || ! cargo check --locked --no-default-features --all-targets; then
+if ! cargo test --locked ||
+    ! cargo check --locked --no-default-features --features cli --all-targets ||
+    ! cargo check --locked --no-default-features --all-targets; then
     echo "audit-fix: the updated dependencies fail the build or tests" >&2
     git checkout -- Cargo.toml Cargo.lock
     exit 1
