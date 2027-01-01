@@ -98,9 +98,10 @@ version, and, if an advisory remains, moves those still flagged to their
 latest incompatible version. It commits only after `cargo deny`, the tests,
 the tests of the `iroh` feature, and the builds without `self-update`
 and without `cli` pass: one commit lists the advisories,
-and a second bumps the patch version, or the minor version after an
-incompatible upgrade, in `Cargo.toml`, `Cargo.lock`, this file, and
-[`prior-art.md`](prior-art.md). When no update clears the advisories, the
+and a second bumps the version in `Cargo.toml`, `Cargo.lock`, this file,
+[`prior-art.md`](prior-art.md), and [`LIBRARY.md`](LIBRARY.md): the patch
+version, the minor version after an incompatible upgrade, or the major version
+when that was of a dependency whose types are in the library's interface. When no update clears the advisories, the
 workflow fails and the fix is manual. Pull requests opened with the
 workflow's token start no other workflow, which is why the script runs the
 checks itself. The workflow needs "Allow GitHub Actions to create and approve

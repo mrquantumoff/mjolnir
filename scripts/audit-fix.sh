@@ -7,7 +7,8 @@
 # 2. Each flagged direct dependency gets its requirement raised to the
 #    latest compatible version, so builds without the lockfile get the fix.
 # 3. A direct dependency still flagged moves to its latest incompatible
-#    version, and the version bump is then minor instead of patch.
+#    version, and the version bump is then minor instead of patch, or major
+#    when the library's interface has types of that dependency.
 #
 # The tests, the no-self-update build, and the library alone must pass before anything is
 # committed. It exits 0 without changes when the check already passes, and
@@ -68,12 +69,17 @@ fi
 echo "audit-fix: flagged advisories:"
 echo "$advisories"
 
+# docs/LIBRARY.md promises these within a major version.
+public='^(anyhow|iroh|serde|tokio)$'
+
 bump=patch
 cargo update
 upgrade compatible $(cut -f2 <<<"$advisories" | direct)
 if ! deny_ok; then
-    upgrade incompatible $(flagged | cut -f2 | direct)
+    incompatible="$(flagged | cut -f2 | direct)"
+    upgrade incompatible $incompatible
     bump=minor
+    if grep -qE "$public" <<<"$incompatible"; then bump=major; fi
 fi
 if ! deny_ok; then
     echo "audit-fix: no update clears these:" >&2
@@ -109,12 +115,14 @@ cargo set-version --bump "$bump"
 new="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
 sed -i "s/v${old//./\\.}\$/v$new/" docs/RELEASING.md
 sed -i "s/| v${old//./\\.} ([A-Z][a-z]* [0-9]*) |/| v$new ($(LC_ALL=C date -u '+%b %Y')) |/" docs/prior-art.md
-for doc in docs/RELEASING.md docs/prior-art.md; do
+sed -i "s/tag = \"v${old//./\\.}\"/tag = \"v$new\"/" docs/LIBRARY.md
+for doc in docs/RELEASING.md docs/prior-art.md docs/LIBRARY.md; do
     if ! grep -q "v$new" "$doc"; then
         echo "audit-fix: $doc does not hold v$old where expected; bump it by hand" >&2
         exit 1
     fi
 done
-git commit -q -m "Bump the version to $new" -- Cargo.toml Cargo.lock docs/RELEASING.md docs/prior-art.md
+git commit -q -m "Bump the version to $new" -- \
+    Cargo.toml Cargo.lock docs/RELEASING.md docs/prior-art.md docs/LIBRARY.md
 
 echo "audit-fix: updated past ${ids[*]} and bumped $old to $new"

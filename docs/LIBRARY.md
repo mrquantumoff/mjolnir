@@ -24,6 +24,24 @@ mjolnir = { git = "https://github.com/mrquantumoff/mjolnir", tag = "v1.0.0", def
 Tunnels need a tokio runtime with its I/O and time enabled. Transfers block
 the thread they are called on and start threads of their own.
 
+### On 64-bit ARM
+
+AES-256-GCM uses the CPU's instructions only in a build with these flags.
+Cargo reads them from the program's own `.cargo/config.toml`, not from a
+dependency's:
+
+```toml
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+aes"]
+```
+
+Without them, `Cipher::default()` is ChaCha20-Poly1305 there, which is fast
+without such instructions. AES-256-GCM still works, and so do peers that
+choose it, but many times slower.
+
 ## What there is
 
 | | |
@@ -64,13 +82,14 @@ A tunnel needs a stream of bytes each way, and TCP is only the default.
 - `ClientConfig::dialer` takes a `Dialer`, made from any `Dial`: a function
   that connects to the server. `ServerHandle::serve` takes the other end of
   such a connection. A server made with `TunnelServer::new` has no port at
-  all. `Conn` says what the stream has to do.
+  all. `Conn` says what the stream has to do; for a TCP stream, use
+  `Conn::tcp`.
 - The `iroh` feature has both for [iroh](https://docs.rs/iroh), which is QUIC
   that finds a direct way through NATs or uses a relay server. The program
   brings the server's address to the client, and chooses whether the two may
   learn each other's IP addresses. They can as soon as they are connected,
   and mjolnir authenticates only after that. `Paths::RelayOnly` keeps them
-  hidden.
+  hidden, and connects through no relay but those that the program gave.
 
 mjolnir authenticates and encrypts on top of whatever carries it, with the
 same keys.
@@ -95,7 +114,7 @@ and variants in minor versions. So build configs as above, and have a `_` arm
 when matching.
 
 Some types of other crates are part of the interface: those of `anyhow` 1,
-`tokio` 1, and `iroh` 1. A new major version of one of them is a new major
+`tokio` 1, `serde` 1, and `iroh` 1. A new major version of one of them is a new major
 version here.
 
 CI builds with the Rust release named in
@@ -116,9 +135,14 @@ protocol follows for this are in [TUNNEL.md](TUNNEL.md#versions).
   client connects from.
 - `TunnelClient` and `TunnelServer` return `tunnel::Error`. `?` turns it into an
   `anyhow::Error` as before.
-- `from` in an `Event` is an `Origin`.
+- `from` in an `Event` is an `Origin`. Patterns for its variants end in `..`,
+  and `Event::Reconnected` has where the server listens now.
+- A `match` on `Cipher`, `KeyOption`, `Phase` or `Cancelled` needs a `_` arm.
 - Configs, `Permits`, `Limits`, `Questions`, `Backoff` and `ShellRequest` cannot be
   written as struct literals. Start from `new` or `default` and set fields.
-- `mjolnir::progress` and `mjolnir::send` are no longer modules. What was in
-  them is at the top of the crate.
+- `mjolnir::progress`, `mjolnir::send` and `mjolnir::fsops` are no longer
+  modules. `mjolnir::keys`, `recv`, `filemap`, `crypto` and `manifest` are not
+  part of the interface. What a program needs of them is at the top of the
+  crate, such as `mjolnir::PrivateKey` and `mjolnir::RecvConfig`.
+- `mjolnir::web`, `shutdown`, `terminal` and `service` need the `cli` feature.
 - Depend on it with `default-features = false`.

@@ -344,8 +344,9 @@ Versions from 0.6 on work with each other. What may change is therefore
 limited:
 
 - A control message may get fields at its end. A reader ignores bytes after
-  the fields that it knows. Only `Hello` cannot grow, because of its fixed
-  length.
+  the fields that it knows, and takes a message from an older peer that ends
+  before the new ones, which postcard does not do by itself. Only `Hello`
+  cannot grow, because of its fixed length.
 - A tag is never used for anything else. A side that gets a tag it does not
   know ends the session, so a new message is sent only to a peer that is known
   to take it. The server can say what it takes in new fields of `Welcome`.

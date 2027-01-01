@@ -46,6 +46,7 @@ pub enum EntryKind {
 /// permissions and nothing else.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preserve {
     pub perms: bool,
     pub times: bool,
@@ -95,6 +96,7 @@ impl FromStr for Preserve {
 /// The receiver's guard against a hostile or careless sender.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ApplyPolicy {
     /// Keep setuid, setgid, and sticky (`recv --allow-special-bits`).
     pub allow_special_bits: bool,

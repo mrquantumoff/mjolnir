@@ -17,6 +17,9 @@
 //! `iroh` adds `tunnel::iroh`, which carries tunnels over QUIC and through
 //! NATs.
 //!
+//! On 64-bit ARM, AES-256-GCM is slow unless the program sets the compiler
+//! flags that `docs/LIBRARY.md` gives, and [`Cipher::default`] is the other one.
+//!
 //! What this documentation shows is the library's interface, and it follows
 //! semantic versioning. Modules it does not show are there for the command
 //! and for tests, and change in any release. `docs/LIBRARY.md` has the
