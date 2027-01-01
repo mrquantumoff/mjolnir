@@ -134,6 +134,19 @@ fn prepare(stream: &TcpStream) {
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
+/// For a control connection: gives up on it when what was sent stays
+/// unacknowledged for as long as keepalive takes on an idle one. Keepalive
+/// pauses while data is in flight, and Linux would resend for 15 minutes.
+///
+/// Not for streams: it also ends a connection whose peer is there but has
+/// not read for that long, which a slow target or application may do.
+fn prepare_control(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = SockRef::from(stream).set_tcp_user_timeout(Some(Duration::from_secs(60)));
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
+}
+
 /// Connects to the first of `addrs` that answers.
 async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream> {
     let mut last = anyhow!("no addresses to connect to");

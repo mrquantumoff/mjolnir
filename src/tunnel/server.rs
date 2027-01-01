@@ -34,7 +34,7 @@ use super::shell::host::{self, Program, Pty};
 use super::spec::{HostPort, Permits};
 use super::{
     GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_target, connections, human,
-    prepare,
+    prepare, prepare_control,
 };
 use crate::crypto::{Cipher, NOISE_MSG1_MAX, Responder, SessionKeys};
 use crate::keys::{PrivateKey, PublicKey};
@@ -644,6 +644,7 @@ async fn control(
     // messages are tiny and read promptly, so this never limits a live
     // client.
     let _ = socket2::SockRef::from(&stream).set_send_buffer_size(CTRL_SEND_BUF);
+    prepare_control(&stream);
     let (r, w) = stream.into_split();
     let mut tx = CtrlTx::new(w, &keys, false);
     let rx = rx.with_reader(|()| BufReader::new(r));

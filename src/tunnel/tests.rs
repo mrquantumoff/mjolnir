@@ -554,3 +554,30 @@ async fn a_client_that_stops_reading_is_disconnected() {
         sent.get()
     );
 }
+
+/// Both ends give up on a control connection whose peer vanished with data
+/// on its way, which TCP keepalive alone does not notice.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn control_connections_do_not_wait_long_for_an_acknowledgement() {
+    use std::os::fd::BorrowedFd;
+
+    let srv = start_server(&[], &[]).await;
+    let _client = TunnelClient::connect(cfg(&srv, 1, &[])).await.unwrap();
+    let mut ends = 0;
+    for fd in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let fd = fd.unwrap().file_name().to_str().unwrap().parse().unwrap();
+        // Only asked about, so one that closes meanwhile does no harm.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let socket = socket2::SockRef::from(&fd);
+        let (Ok(local), Ok(peer)) = (socket.local_addr(), socket.peer_addr()) else {
+            continue;
+        };
+        if [local.as_socket(), peer.as_socket()].contains(&Some(srv.addr)) {
+            let limit = socket.tcp_user_timeout().unwrap();
+            assert_eq!(limit, Some(Duration::from_secs(60)));
+            ends += 1;
+        }
+    }
+    assert_eq!(ends, 2);
+}

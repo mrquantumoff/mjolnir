@@ -33,7 +33,7 @@ use super::shell::{
 use super::spec::{ForwardSpec, HostPort};
 use super::{
     CONNECT_TIMEOUT, GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_any,
-    connect_target, connections, human,
+    connect_target, connections, human, prepare_control,
 };
 use crate::crypto::{Cipher, Initiator, NOISE_MSG_MAX, REJECTED, SessionKeys};
 use crate::keys::{PrivateKey, PublicKey};
@@ -672,7 +672,14 @@ impl Session {
         let Conn {
             r: mut reader,
             w: mut writer,
-        } = dialer.dial().await?;
+        } = match &dialer {
+            Dialer::Direct(addrs) => {
+                let socket = connect_any(addrs).await?;
+                prepare_control(&socket);
+                socket.into()
+            }
+            Dialer::Via(hop) => hop.dial().await?,
+        };
         let handshake = async {
             writer
                 .write_all(&ConnKind::TunnelControl.preamble())

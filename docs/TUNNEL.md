@@ -87,7 +87,8 @@ while no session is up they reset every connection at once.
 
 A client that loses the network without closing its session leaves that
 session on the server, with its `-R` listeners and one of the key's 8
-session places, until TCP keepalive gives up on it, about a minute later.
+session places, until TCP gives up on it, about a minute later. (On systems other than
+Linux it can take longer if something was on its way to the client.)
 Until then, a reconnect can fail with the `-R` port in use or the key's
 session limit reached, and the client keeps retrying.
 
