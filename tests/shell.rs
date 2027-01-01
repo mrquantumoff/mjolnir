@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use mjolnir::keys::{AuthorizedKey, KeyOption};
 use mjolnir::tunnel::{
-    Authorize, ClientConfig, Events, Jump, Permits, Policy, ServerConfig, ShellRequest,
+    Authorize, ClientConfig, Events, Jump, Permits, Policy, Question, ServerConfig, ShellRequest,
     TunnelClient, TunnelServer, WindowSize,
 };
 use mjolnir::{Cipher, PrivateKey, PublicKey};
@@ -32,18 +32,18 @@ async fn serve(client: &PrivateKey, options: Vec<KeyOption>, defaults: Permits) 
         key: client.public_key(),
         options,
     };
-    let server = TunnelServer::bind(ServerConfig {
-        events: Events::stderr(),
-        verbose: true,
-        ..ServerConfig::new(
-            "127.0.0.1:0".parse().unwrap(),
+    let server = TunnelServer::bind("127.0.0.1:0".parse().unwrap(), {
+        let mut cfg = ServerConfig::new(
             PrivateKey::generate(),
             Policy::new(&[entry], defaults).unwrap(),
-        )
+        );
+        cfg.events = Events::stderr();
+        cfg.verbose = true;
+        cfg
     })
     .await
     .unwrap();
-    let (addr, key) = (server.local_addr(), server.public_key());
+    let (addr, key) = (server.local_addr().unwrap(), server.public_key());
     tokio::spawn(server.run());
     Server { addr, key }
 }
@@ -53,18 +53,12 @@ async fn shell_server(client: &PrivateKey) -> Server {
 }
 
 fn cfg(server: &Server, key: &PrivateKey, conns: u32) -> ClientConfig {
-    ClientConfig {
-        addr: server.addr.to_string(),
-        key: key.clone(),
-        peer: server.key,
-        jumps: vec![],
-        cipher: Cipher::Aes256Gcm,
-        conns,
-        local: vec![],
-        remote: vec![],
-        events: Events::stderr(),
-        verbose: true,
-    }
+    let mut cfg = ClientConfig::new(server.addr.to_string(), key.clone(), server.key);
+    cfg.cipher = Cipher::Aes256Gcm;
+    cfg.conns = conns;
+    cfg.events = Events::stderr();
+    cfg.verbose = true;
+    cfg
 }
 
 const SIZE: WindowSize = WindowSize {
@@ -75,13 +69,12 @@ const SIZE: WindowSize = WindowSize {
 };
 
 fn request(command: &str, tty: bool) -> ShellRequest {
-    ShellRequest {
-        user: None,
-        command: Some(command.into()),
-        env: vec![("TERM".into(), "xterm-test".into())],
-        tty: tty.then_some(SIZE),
-        obscure: Some(Duration::from_millis(20)),
-    }
+    let mut request = ShellRequest::default();
+    request.command = Some(command.into());
+    request.env = vec![("TERM".into(), "xterm-test".into())];
+    request.tty = tty.then_some(SIZE);
+    request.obscure = Some(Duration::from_millis(20));
+    request
 }
 
 /// A shell in progress and this side's ends of it.
@@ -90,7 +83,7 @@ struct Running {
     output: DuplexStream,
     errors: DuplexStream,
     size: watch::Sender<WindowSize>,
-    status: JoinHandle<Result<i32>>,
+    status: JoinHandle<Result<i32, mjolnir::tunnel::Error>>,
 }
 
 async fn start(cfg: ClientConfig, request: ShellRequest) -> Running {
@@ -378,24 +371,24 @@ async fn losing_the_client_hangs_up_on_the_program() {
 async fn a_shell_ends_when_its_permit_is_taken_back() {
     struct Shells(AtomicBool);
     impl Authorize for Shells {
-        async fn permits(&self, _: PublicKey) -> Result<Option<Permits>> {
-            Ok(Some(Permits {
-                shell: self.0.load(Relaxed),
-                ..Permits::default()
+        async fn permits(&self, _: Question) -> Result<Option<Permits>> {
+            Ok(Some({
+                let mut permits = Permits::default();
+                permits.shell = self.0.load(Relaxed);
+                permits
             }))
         }
     }
     let key = PrivateKey::generate();
     for tty in [false, true] {
         let shells = Arc::new(Shells(AtomicBool::new(true)));
-        let server = TunnelServer::bind(ServerConfig::new(
+        let server = TunnelServer::bind(
             "127.0.0.1:0".parse().unwrap(),
-            PrivateKey::generate(),
-            shells.clone(),
-        ))
+            ServerConfig::new(PrivateKey::generate(), shells.clone()),
+        )
         .await
         .unwrap();
-        let (addr, handle) = (server.local_addr(), server.handle());
+        let (addr, handle) = (server.local_addr().unwrap(), server.handle());
         let at = Server {
             addr,
             key: server.public_key(),
@@ -420,10 +413,11 @@ async fn a_shell_ends_when_its_permit_is_taken_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shell_needs_its_permit() {
     let key = PrivateKey::generate();
-    let everything = Permits {
-        open: vec!["*".parse().unwrap()],
-        listen: vec!["*".parse().unwrap()],
-        ..Permits::default()
+    let everything = {
+        let mut permits = Permits::default();
+        permits.open = vec!["*".parse().unwrap()];
+        permits.listen = vec!["*".parse().unwrap()];
+        permits
     };
     let server = serve(&key, vec![], everything).await;
     for tty in [false, true] {

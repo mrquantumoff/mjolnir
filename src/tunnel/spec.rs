@@ -170,7 +170,8 @@ impl fmt::Display for Pattern {
 
 /// What one client key may do: open connections to (`-L`), and listen on
 /// the server (`-R`), and whether it may run programs there. Empty lists
-/// allow nothing.
+/// allow nothing, which is the default.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permits {
     pub open: Vec<Pattern>,

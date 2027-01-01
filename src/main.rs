@@ -425,18 +425,14 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             if stdio.is_none() && local.is_empty() && remote.is_empty() {
                 bail!("nothing to forward: pass -L, -R, or -W");
             }
-            let cfg = tunnel::ClientConfig {
-                addr,
-                key: PrivateKey::load(&key)?,
-                peer,
-                jumps,
-                cipher,
-                conns: connections,
-                local,
-                remote,
-                events: Events::stderr(),
-                verbose,
-            };
+            let mut cfg = tunnel::ClientConfig::new(addr, PrivateKey::load(&key)?, peer);
+            cfg.jumps = jumps;
+            cfg.cipher = cipher;
+            cfg.conns = connections;
+            cfg.local = local;
+            cfg.remote = remote;
+            cfg.events = Events::stderr();
+            cfg.verbose = verbose;
             block_on(async move {
                 let stop = stopped();
                 tokio::pin!(stop);
@@ -453,7 +449,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 };
                 match stdio {
                     Some(target) => tokio::select! {
-                        carried = client.stdio(target) => carried.map(drop),
+                        carried = client.stdio(target) => carried.map(drop).map_err(Into::into),
                         () = &mut stop => stopped_early(),
                     },
                     None => {
@@ -462,7 +458,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                             client.run_reconnecting(Backoff::default(), stop).await;
                             Ok(())
                         } else {
-                            client.run_until(stop).await
+                            Ok(client.run_until(stop).await?)
                         }
                     }
                 }
@@ -496,30 +492,28 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 key,
                 options: Vec::new(),
             }));
-            let defaults = Permits {
-                open: permit_open,
-                listen: permit_listen,
-                #[cfg(unix)]
-                shell: permit_shell,
-                #[cfg(not(unix))]
-                shell: false,
-                rate: None,
-            };
+            let mut defaults = Permits::default();
+            defaults.open = permit_open;
+            defaults.listen = permit_listen;
+            #[cfg(unix)]
+            {
+                defaults.shell = permit_shell;
+            }
             let key = PrivateKey::load(&key)?;
             let policy = Policy::new(&entries, defaults)?;
             if policy.keys().is_empty() {
                 bail!("no authorized client keys: pass --authorized FILE or --allow KEY");
             }
-            let cfg = tunnel::ServerConfig {
-                events: Events::stderr(),
-                verbose,
-                ..tunnel::ServerConfig::new(listen, key, policy)
-            };
+            let mut cfg = tunnel::ServerConfig::new(key, policy);
+            cfg.events = Events::stderr();
+            cfg.verbose = verbose;
             block_on(async move {
-                let server = tunnel::TunnelServer::bind(cfg).await?;
+                let server = tunnel::TunnelServer::bind(listen, cfg).await?;
                 eprintln!("public key {}", server.public_key());
-                eprintln!("listening on {}", server.local_addr());
-                server.run_until(stopped()).await
+                if let Some(addr) = server.local_addr() {
+                    eprintln!("listening on {addr}");
+                }
+                Ok(server.run_until(stopped()).await?)
             })?;
         }
         Cmd::Serve {

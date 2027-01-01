@@ -451,20 +451,16 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         .jumps
         .iter()
         .filter(|hop| !hop.eq_ignore_ascii_case("none"));
-    let cfg = tunnel::ClientConfig {
-        addr: addr.to_string(),
-        key,
-        peer,
-        jumps: jumps
-            .map(|hop| parse_jump(hop, known_hosts))
-            .collect::<Result<_>>()?,
-        cipher: args.cipher.first().copied().unwrap_or_default(),
-        conns: args.connections,
-        local: std::mem::take(&mut args.local),
-        remote: std::mem::take(&mut args.remote),
-        events: Events::stderr(),
-        verbose: args.verbose > 0,
-    };
+    let mut cfg = tunnel::ClientConfig::new(addr.to_string(), key, peer);
+    cfg.jumps = jumps
+        .map(|hop| parse_jump(hop, known_hosts))
+        .collect::<Result<_>>()?;
+    cfg.cipher = args.cipher.first().copied().unwrap_or_default();
+    cfg.conns = args.connections;
+    cfg.local = std::mem::take(&mut args.local);
+    cfg.remote = std::mem::take(&mut args.remote);
+    cfg.events = Events::stderr();
+    cfg.verbose = args.verbose > 0;
     let work = async {
         let picked: Vec<_> = cfg
             .remote
@@ -488,12 +484,15 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         if let Some(target) = args.stdio.clone() {
             if args.no_stdin {
                 let (input, output) = (tokio::io::empty(), terminal::output());
-                return client.carry(target, input, output).await.map(|_| 0);
+                client.carry(target, input, output).await?;
+                return Ok(0);
             }
-            return client.stdio(target).await.map(|_| 0);
+            client.stdio(target).await?;
+            return Ok(0);
         }
         if args.no_command {
-            return client.run().await.map(|()| 0);
+            client.run().await?;
+            return Ok(0);
         }
         let obscure = named.obscure.unwrap_or_default();
         shell(client, &args, user, obscure).await
@@ -534,13 +533,12 @@ async fn shell(
         TtyWish::Yes | TtyWish::Force => true,
     };
     let size = terminal::sizes()?;
-    let request = ShellRequest {
-        user,
-        command,
-        env: terminal::environment(tty),
-        tty: tty.then(|| *size.borrow()),
-        obscure,
-    };
+    let mut request = ShellRequest::default();
+    request.user = user;
+    request.command = command;
+    request.env = terminal::environment(tty);
+    request.tty = tty.then(|| *size.borrow());
+    request.obscure = obscure;
     // Raw until this function's future ends, however it ends.
     let raw = OnceCell::new();
     let started = || {
@@ -552,13 +550,15 @@ async fn shell(
     let (out, err) = (terminal::output(), terminal::errors());
     if args.no_stdin {
         let input = tokio::io::empty();
-        return client.shell(request, input, out, err, size, started).await;
+        let status = client.shell(request, input, out, err, size, started);
+        return Ok(status.await?);
     }
     // As with ssh, only a terminal has the escape.
     let escape = args.escape.first().map_or(Some(b'~'), |c| c.0);
     let escape = escape.filter(|_| tty && on_terminal);
     let input = terminal::Escape::new(terminal::input(tty && on_terminal), escape);
-    client.shell(request, input, out, err, size, started).await
+    let status = client.shell(request, input, out, err, size, started);
+    Ok(status.await?)
 }
 
 #[cfg(test)]

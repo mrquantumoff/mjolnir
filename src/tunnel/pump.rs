@@ -42,8 +42,8 @@ use super::proto::{
 };
 use crate::crypto::{Cipher, FrameKey, SessionKeys, TAG_LEN};
 
-/// Out-of-order stream bytes one process (a server or a client) holds at
-/// once, over all its streams. Each stream may hold one frame more.
+/// Out-of-order stream bytes one client holds at once, over all its
+/// streams, and a server unless told otherwise. Each stream may hold one frame more.
 pub const BUFFER_BUDGET: usize = 256 << 20;
 /// The budget is counted in units of this many bytes, the floor of a
 /// frame's cost.
@@ -95,7 +95,9 @@ pub(crate) struct Budget {
 impl Budget {
     pub(crate) fn new(bytes: usize) -> Self {
         Budget {
-            shared: Arc::new(Semaphore::new(bytes / BUDGET_UNIT)),
+            shared: Arc::new(Semaphore::new(
+                (bytes / BUDGET_UNIT).min(Semaphore::MAX_PERMITS),
+            )),
             per_stream: None,
             pace: None,
         }
@@ -119,6 +121,7 @@ impl Budget {
 }
 
 /// Plaintext bytes moved each way.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
     pub sent: u64,
@@ -397,7 +400,7 @@ async fn write_conn(
         .encode();
         buf[..FRAME_HEADER_LEN].copy_from_slice(&header);
         key.seal(k, &frame_aad(&sid, &header), &mut buf[FRAME_HEADER_LEN..])?;
-        w.write_all(&buf)
+        async { w.write_all(&buf).await.and(w.flush().await) }
             .await
             .context("writing a stream connection")?;
     }
@@ -910,7 +913,7 @@ mod tests {
     }
 
     fn conns(sockets: Vec<TcpStream>) -> Vec<Conn> {
-        sockets.into_iter().map(Conn::from).collect()
+        sockets.into_iter().map(Conn::tcp).collect()
     }
 
     fn budget() -> Budget {

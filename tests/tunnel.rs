@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mjolnir::keys::{AuthorizedKey, KeyOption};
 use mjolnir::tunnel::{
     Authorize, Backoff, ClientConfig, Event, Events, ForwardSpec, Jump, Limits, Permits, Policy,
-    Questions, Rate, Refusal, ServerConfig, ServerHandle, TunnelClient, TunnelServer,
+    Question, Questions, Rate, Refusal, ServerConfig, ServerHandle, TunnelClient, TunnelServer,
 };
 use mjolnir::{Cipher, PrivateKey, PublicKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,12 +50,11 @@ struct Setup {
     _server: JoinHandle<()>,
 }
 
-fn server_cfg(listen: SocketAddr, key: &PrivateKey, authorize: impl Authorize) -> ServerConfig {
-    ServerConfig {
-        events: Events::stderr(),
-        verbose: true,
-        ..ServerConfig::new(listen, key.clone(), authorize)
-    }
+fn server_cfg(key: &PrivateKey, authorize: impl Authorize) -> ServerConfig {
+    let mut cfg = ServerConfig::new(key.clone(), authorize);
+    cfg.events = Events::stderr();
+    cfg.verbose = true;
+    cfg
 }
 
 async fn server(
@@ -64,14 +63,13 @@ async fn server(
 ) -> Setup {
     let client_key = PrivateKey::generate();
     let policy = Policy::new(&entries(&client_key), permits).unwrap();
-    let server = TunnelServer::bind(server_cfg(
+    let server = TunnelServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        &PrivateKey::generate(),
-        policy,
-    ))
+        server_cfg(&PrivateKey::generate(), policy),
+    )
     .await
     .unwrap();
-    let (addr, key) = (server.local_addr(), server.public_key());
+    let (addr, key) = (server.local_addr().unwrap(), server.public_key());
     let handle = tokio::spawn(async move {
         server.run().await.unwrap();
     });
@@ -91,26 +89,25 @@ fn plain(key: &PrivateKey) -> Vec<AuthorizedKey> {
 }
 
 fn permits(open: &[&str], listen: &[&str]) -> Permits {
-    Permits {
-        open: open.iter().map(|p| p.parse().unwrap()).collect(),
-        listen: listen.iter().map(|p| p.parse().unwrap()).collect(),
-        ..Permits::default()
-    }
+    let mut permits = Permits::default();
+    permits.open = open.iter().map(|p| p.parse().unwrap()).collect();
+    permits.listen = listen.iter().map(|p| p.parse().unwrap()).collect();
+    permits
 }
 
 fn client_cfg(setup: &Setup, conns: u32, local: &[String], remote: &[String]) -> ClientConfig {
-    ClientConfig {
-        addr: setup.server.to_string(),
-        key: setup.client_key.clone(),
-        peer: setup.server_key,
-        jumps: vec![],
-        cipher: Cipher::Aes256Gcm,
-        conns,
-        local: local.iter().map(|s| s.parse().unwrap()).collect(),
-        remote: remote.iter().map(|s| s.parse().unwrap()).collect(),
-        events: Events::stderr(),
-        verbose: true,
-    }
+    let mut cfg = ClientConfig::new(
+        setup.server.to_string(),
+        setup.client_key.clone(),
+        setup.server_key,
+    );
+    cfg.cipher = Cipher::Aes256Gcm;
+    cfg.conns = conns;
+    cfg.local = local.iter().map(|s| s.parse().unwrap()).collect();
+    cfg.remote = remote.iter().map(|s| s.parse().unwrap()).collect();
+    cfg.events = Events::stderr();
+    cfg.verbose = true;
+    cfg
 }
 
 /// Sends `data`, half-closes, and returns everything read back.
@@ -473,28 +470,31 @@ async fn stopping_or_losing_the_client_resets_its_streams() {
 async fn stopping_the_server_resets_its_streams() {
     let target = holding_server().await;
     let client_key = PrivateKey::generate();
-    let server = TunnelServer::bind(server_cfg(
+    let server = TunnelServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        &PrivateKey::generate(),
-        Policy::new(&plain(&client_key), permits(&[], &["127.0.0.1:*"])).unwrap(),
-    ))
+        server_cfg(
+            &PrivateKey::generate(),
+            Policy::new(&plain(&client_key), permits(&[], &["127.0.0.1:*"])).unwrap(),
+        ),
+    )
     .await
     .unwrap();
-    let cfg = ClientConfig {
-        addr: server.local_addr().to_string(),
-        key: client_key,
-        peer: server.public_key(),
-        jumps: vec![],
-        cipher: Cipher::ChaCha20Poly1305,
-        conns: 2,
-        local: vec![],
-        remote: vec![
+    let cfg = {
+        let mut cfg = ClientConfig::new(
+            server.local_addr().unwrap().to_string(),
+            client_key,
+            server.public_key(),
+        );
+        cfg.cipher = Cipher::ChaCha20Poly1305;
+        cfg.conns = 2;
+        cfg.remote = vec![
             format!("127.0.0.1:0:127.0.0.1:{}", target.port())
                 .parse()
                 .unwrap(),
-        ],
-        events: Events::stderr(),
-        verbose: true,
+        ];
+        cfg.events = Events::stderr();
+        cfg.verbose = true;
+        cfg
     };
     let stop = std::sync::Arc::new(tokio::sync::Notify::new());
     let serving = tokio::spawn({
@@ -627,11 +627,13 @@ async fn stdio_closes_stdout_when_the_target_ends() {
 }
 
 /// Waits short enough for a test, and never started over.
-const QUICK: Backoff = Backoff {
-    initial: Duration::from_millis(50),
-    max: Duration::from_millis(500),
-    stable: Duration::from_secs(3600),
-};
+fn quick() -> Backoff {
+    let mut backoff = Backoff::default();
+    backoff.initial = Duration::from_millis(50);
+    backoff.max = Duration::from_millis(500);
+    backoff.stable = Duration::from_secs(3600);
+    backoff
+}
 
 /// A server that runs until [`Running::stop`].
 struct Running {
@@ -641,10 +643,10 @@ struct Running {
 }
 
 async fn start(listen: SocketAddr, key: &PrivateKey, policy: &Policy) -> Running {
-    let server = TunnelServer::bind(server_cfg(listen, key, policy.clone()))
+    let server = TunnelServer::bind(listen, server_cfg(key, policy.clone()))
         .await
         .unwrap();
-    let addr = server.local_addr();
+    let addr = server.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
     let serving = tokio::spawn({
         let stop = stop.clone();
@@ -715,17 +717,16 @@ async fn a_reconnecting_client_forwards_again_after_the_server_restarts() {
     let server = start("127.0.0.1:0".parse().unwrap(), &server_key, &policy).await;
     let remote = SocketAddr::from(([127, 0, 0, 1], free_port().await));
     let target = format!("127.0.0.1:{}", echo.port());
-    let client = TunnelClient::connect(ClientConfig {
-        addr: server.addr.to_string(),
-        key: client_key,
-        peer: server_key.public_key(),
-        jumps: vec![],
-        cipher: Cipher::Aes256Gcm,
-        conns: 2,
-        local: vec![format!("127.0.0.1:0:{target}").parse().unwrap()],
-        remote: vec![format!("{remote}:{target}").parse().unwrap()],
-        events: Events::stderr(),
-        verbose: true,
+    let client = TunnelClient::connect({
+        let mut cfg =
+            ClientConfig::new(server.addr.to_string(), client_key, server_key.public_key());
+        cfg.cipher = Cipher::Aes256Gcm;
+        cfg.conns = 2;
+        cfg.local = vec![format!("127.0.0.1:0:{target}").parse().unwrap()];
+        cfg.remote = vec![format!("{remote}:{target}").parse().unwrap()];
+        cfg.events = Events::stderr();
+        cfg.verbose = true;
+        cfg
     })
     .await
     .unwrap();
@@ -733,7 +734,7 @@ async fn a_reconnecting_client_forwards_again_after_the_server_restarts() {
     let stop = Arc::new(Notify::new());
     let run = tokio::spawn({
         let stop = stop.clone();
-        client.run_reconnecting(QUICK, async move { stop.notified().await })
+        client.run_reconnecting(quick(), async move { stop.notified().await })
     });
     let data = pattern(1 << 20, 11);
     for addr in [local, remote] {
@@ -775,26 +776,22 @@ async fn a_reconnecting_client_stops_at_once_while_it_waits() {
     let (client_key, server_key) = (PrivateKey::generate(), PrivateKey::generate());
     let policy = Policy::new(&plain(&client_key), permits(&["127.0.0.1:*"], &[])).unwrap();
     let server = start("127.0.0.1:0".parse().unwrap(), &server_key, &policy).await;
-    let client = TunnelClient::connect(ClientConfig {
-        addr: server.addr.to_string(),
-        key: client_key,
-        peer: server_key.public_key(),
-        jumps: vec![],
-        cipher: Cipher::Aes256Gcm,
-        conns: 1,
-        local: vec!["127.0.0.1:0:127.0.0.1:1".parse().unwrap()],
-        remote: vec![],
-        events: Events::stderr(),
-        verbose: true,
+    let client = TunnelClient::connect({
+        let mut cfg =
+            ClientConfig::new(server.addr.to_string(), client_key, server_key.public_key());
+        cfg.cipher = Cipher::Aes256Gcm;
+        cfg.conns = 1;
+        cfg.local = vec!["127.0.0.1:0:127.0.0.1:1".parse().unwrap()];
+        cfg.events = Events::stderr();
+        cfg.verbose = true;
+        cfg
     })
     .await
     .unwrap();
     let local = client.local_addrs()[0];
     let stop = Arc::new(Notify::new());
-    let backoff = Backoff {
-        initial: Duration::from_secs(3600),
-        ..QUICK
-    };
+    let mut backoff = quick();
+    backoff.initial = Duration::from_secs(3600);
     let run = tokio::spawn({
         let stop = stop.clone();
         client.run_reconnecting(backoff, async move { stop.notified().await })
@@ -939,7 +936,7 @@ struct Guests {
 }
 
 impl Authorize for Guests {
-    async fn permits(&self, key: PublicKey) -> anyhow::Result<Option<Permits>> {
+    async fn permits(&self, Question { key, .. }: Question) -> anyhow::Result<Option<Permits>> {
         anyhow::ensure!(!self.unreachable.load(Relaxed), "nobody there");
         let answer = self.list.lock().unwrap().get(&key).cloned();
         let slow = *self.slow.lock().unwrap();
@@ -969,20 +966,19 @@ struct Asking {
 async fn asking(adjust: impl FnOnce(&mut ServerConfig)) -> Asking {
     let guests = Arc::new(Guests::default());
     let (tell, events) = unbounded_channel();
-    let mut cfg = ServerConfig {
-        events: Events::new(move |event| drop(tell.send(event))),
-        ..ServerConfig::new(
-            "127.0.0.1:0".parse().unwrap(),
-            PrivateKey::generate(),
-            guests.clone(),
-        )
+    let mut cfg = {
+        let mut cfg = ServerConfig::new(PrivateKey::generate(), guests.clone());
+        cfg.events = Events::new(move |event| drop(tell.send(event)));
+        cfg
     };
     adjust(&mut cfg);
-    let server = TunnelServer::bind(cfg).await.unwrap();
+    let server = TunnelServer::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
     let handle = server.handle();
     let setup = Setup {
         client_key: PrivateKey::generate(),
-        server: server.local_addr(),
+        server: server.local_addr().unwrap(),
         server_key: server.public_key(),
         _server: tokio::spawn(async move { server.run().await.unwrap() }),
     };
@@ -1049,9 +1045,10 @@ async fn a_key_is_let_in_and_taken_out_while_the_server_runs() {
     let echo = echo_server().await;
     let mut server = asking(|_| ()).await;
     let (guest, other) = (server.setup.client_key.clone(), PrivateKey::generate());
-    let cfg = |key: &PrivateKey| ClientConfig {
-        key: key.clone(),
-        ..client_cfg(&server.setup, 1, &[to(echo)], &[])
+    let cfg = |key: &PrivateKey| {
+        let mut cfg = client_cfg(&server.setup, 1, &[to(echo)], &[]);
+        cfg.key = key.clone();
+        cfg
     };
     let refused = connect_error(cfg(&guest)).await;
     assert!(refused.contains("rejected the handshake"), "{refused}");
@@ -1138,9 +1135,10 @@ async fn a_refused_handshake_ends_the_keys_other_sessions() {
     let mut running = Vec::new();
     for key in [&guest, &guest, &other] {
         server.guests.set(key, permits(&["127.0.0.1:*"], &[]));
-        let client = TunnelClient::connect(ClientConfig {
-            key: key.clone(),
-            ..client_cfg(&server.setup, 1, &[to(echo)], &[])
+        let client = TunnelClient::connect({
+            let mut cfg = client_cfg(&server.setup, 1, &[to(echo)], &[]);
+            cfg.key = key.clone();
+            cfg
         });
         let client = client.await.unwrap();
         let local = client.local_addrs()[0];
@@ -1196,14 +1194,15 @@ async fn permits_that_shrink_end_only_what_they_no_longer_cover() {
             permits(&[&open[0], &open[1]], &[&listen[0], &listen[1]]),
         );
         let (tell, mut events) = unbounded_channel();
-        let client = TunnelClient::connect(ClientConfig {
-            events: Events::new(move |event| drop(tell.send(event))),
-            ..client_cfg(
+        let client = TunnelClient::connect({
+            let mut cfg = client_cfg(
                 &server.setup,
                 conns,
                 &[to(kept), to(lost)],
                 &listen.clone().map(|listen| format!("{listen}:{kept}")),
-            )
+            );
+            cfg.events = Events::new(move |event| drop(tell.send(event)));
+            cfg
         })
         .await
         .unwrap();
@@ -1229,7 +1228,7 @@ async fn permits_that_shrink_end_only_what_they_no_longer_cover() {
             expect_reset(stream).await;
         }
         let ended = next_event(&mut events, |e| matches!(e, Event::ListenerEnded { .. })).await;
-        let Event::ListenerEnded { id: 1, error } = ended else {
+        let Event::ListenerEnded { id: 1, error, .. } = ended else {
             panic!("{ended:?}");
         };
         assert!(error.contains("no longer permitted"), "{error}");
@@ -1252,10 +1251,11 @@ async fn live_sessions_are_asked_about_at_an_interval_and_outlive_an_outage() {
     let echo = echo_server().await;
     let grace = Duration::from_millis(1500);
     let mut server = asking(|cfg| {
-        cfg.questions = Questions {
-            again: Some(Duration::from_millis(50)),
-            grace,
-            ..Questions::default()
+        cfg.questions = {
+            let mut questions = Questions::default();
+            questions.again = Some(Duration::from_millis(50));
+            questions.grace = grace;
+            questions
         };
     })
     .await;
@@ -1300,11 +1300,12 @@ async fn live_sessions_are_asked_about_at_an_interval_and_outlive_an_outage() {
 async fn a_servers_limits_can_be_set() {
     let echo = echo_server().await;
     let server = asking(|cfg| {
-        cfg.limits = Limits {
-            sessions: 2,
-            sessions_per_key: 1,
-            streams: 1,
-            ..Limits::default()
+        cfg.limits = {
+            let mut limits = Limits::default();
+            limits.sessions = 2;
+            limits.sessions_per_key = 1;
+            limits.streams = 1;
+            limits
         };
     })
     .await;
@@ -1312,9 +1313,10 @@ async fn a_servers_limits_can_be_set() {
     for key in &keys {
         server.guests.set(key, permits(&["127.0.0.1:*"], &[]));
     }
-    let cfg = |key: &PrivateKey| ClientConfig {
-        key: key.clone(),
-        ..client_cfg(&server.setup, 1, &[to(echo)], &[])
+    let cfg = |key: &PrivateKey| {
+        let mut cfg = client_cfg(&server.setup, 1, &[to(echo)], &[]);
+        cfg.key = key.clone();
+        cfg
     };
     let client = TunnelClient::connect(cfg(&keys[0])).await.unwrap();
     let err = connect_error(cfg(&keys[0])).await;
@@ -1345,19 +1347,21 @@ async fn a_session_is_held_to_its_rate() {
     .await;
     let (guest, fast) = (server.setup.client_key.clone(), PrivateKey::generate());
     server.guests.set(&guest, permits(&["127.0.0.1:*"], &[]));
-    let own = Permits {
-        rate: Some(Rate {
+    let own = {
+        let mut permits = permits(&["127.0.0.1:*"], &[]);
+        permits.rate = Some(Rate {
             bytes_per_sec: 1 << 30,
             burst: 1 << 30,
-        }),
-        ..permits(&["127.0.0.1:*"], &[])
+        });
+        permits
     };
     server.guests.set(&fast, own);
     // At the server's rate, the last would take longer than `LIMIT`.
     for (key, conns, mib) in [(&guest, 1, 1), (&guest, 3, 1), (&fast, 1, 20)] {
-        let client = TunnelClient::connect(ClientConfig {
-            key: key.clone(),
-            ..client_cfg(&server.setup, conns, &[to(echo)], &[])
+        let client = TunnelClient::connect({
+            let mut cfg = client_cfg(&server.setup, conns, &[to(echo)], &[]);
+            cfg.key = key.clone();
+            cfg
         })
         .await
         .unwrap();
@@ -1426,21 +1430,24 @@ async fn a_server_published_on_a_relay_is_reached_through_it() {
     relay.guests.set(&guest, permits(&[&published], &[]));
     inner.guests.set(&guest, permits(&[&echo.to_string()], &[]));
 
-    let publishing = TunnelClient::connect(ClientConfig {
-        remote: vec![
+    let publishing = TunnelClient::connect({
+        let mut cfg =
+            ClientConfig::new(relay.setup.server.to_string(), host, relay.setup.server_key);
+        cfg.remote = vec![
             format!("{published}:{}", inner.setup.server)
                 .parse()
                 .unwrap(),
-        ],
-        ..ClientConfig::new(relay.setup.server.to_string(), host, relay.setup.server_key)
+        ];
+        cfg
     })
     .await
     .unwrap();
     let publishing = tokio::spawn(publishing.run());
-    let cfg = ClientConfig {
-        jumps: vec![jump(&relay.setup)],
-        local: vec![to(echo).parse().unwrap()],
-        ..ClientConfig::new(published, guest.clone(), inner.setup.server_key)
+    let cfg = {
+        let mut cfg = ClientConfig::new(published, guest.clone(), inner.setup.server_key);
+        cfg.jumps = vec![jump(&relay.setup)];
+        cfg.local = vec![to(echo).parse().unwrap()];
+        cfg
     };
     let client = TunnelClient::connect(cfg.clone()).await.unwrap();
     let local = client.local_addrs()[0];

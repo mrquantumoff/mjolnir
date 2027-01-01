@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use super::shell::WindowSize;
 use crate::crypto::{Cipher, CipherState, SessionKeys, TAG_LEN};
+use crate::printable::truncate;
 
 /// The Noise prologue of a tunnel session. It differs from a transfer's, so
 /// a handshake made for one can never open a session of the other.
@@ -153,6 +154,7 @@ impl<W: AsyncWrite + Unpin> CtrlTx<W> {
         buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
         self.cipher.seal(b"", &mut buf[4..])?;
         self.writer.write_all(&buf).await?;
+        self.writer.flush().await?;
         Ok(())
     }
 }
@@ -198,7 +200,7 @@ impl<R: AsyncRead + Unpin> CtrlRx<R> {
             .context("Hello failed to authenticate")?;
         match postcard::from_bytes(&buf[..HELLO_MSG_LEN - TAG_LEN]).context("malformed Hello")? {
             TunnelMsg::Hello { cipher } => Ok(cipher),
-            other => bail!("expected Hello, got {other:?}"),
+            other => bail!("expected Hello, got {}", brief(&other)),
         }
     }
 
@@ -238,6 +240,7 @@ pub async fn write_noise(w: &mut (impl AsyncWrite + Unpin), msg: &[u8]) -> Resul
     let mut buf = len.to_be_bytes().to_vec();
     buf.extend_from_slice(msg);
     w.write_all(&buf).await?;
+    w.flush().await?;
     Ok(())
 }
 
@@ -373,6 +376,11 @@ pub fn frame_aad(session_id: &[u8; 16], header: &[u8; FRAME_HEADER_LEN]) -> [u8;
     aad[..16].copy_from_slice(session_id);
     aad[16..].copy_from_slice(header);
     aad
+}
+
+/// A message for an error: it may hold up to [`MAX_CONTROL_LEN`] of the peer's.
+pub(crate) fn brief(msg: &impl std::fmt::Debug) -> String {
+    truncate(&format!("{msg:?}"), 300).into_owned()
 }
 
 #[cfg(test)]

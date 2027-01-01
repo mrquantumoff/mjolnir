@@ -13,7 +13,10 @@ use tokio::time::{sleep, timeout};
 
 use super::proto::{self, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, StreamCrypto, pump};
-use super::{Authorize, ClientConfig, Permits, Policy, ServerConfig, TunnelClient, TunnelServer};
+use super::{
+    Authorize, ClientConfig, Conn, Permits, Policy, Question, ServerConfig, TunnelClient,
+    TunnelServer,
+};
 use crate::crypto::{Cipher, Initiator, NOISE_MSG_MAX, SessionKeys};
 use crate::keys::{AuthorizedKey, PrivateKey, PublicKey};
 use crate::wire::ConnKind;
@@ -64,14 +67,13 @@ async fn start_server_with_keys(
         },
     )
     .unwrap();
-    let server = TunnelServer::bind(ServerConfig::new(
+    let server = TunnelServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        PrivateKey::generate(),
-        policy,
-    ))
+        ServerConfig::new(PrivateKey::generate(), policy),
+    )
     .await
     .unwrap();
-    let (addr, pubkey) = (server.local_addr(), server.public_key());
+    let (addr, pubkey) = (server.local_addr().unwrap(), server.public_key());
     tokio::spawn(server.run());
     let srv = Srv {
         addr,
@@ -83,16 +85,10 @@ async fn start_server_with_keys(
 
 fn cfg(s: &Srv, conns: u32, local: &[String]) -> ClientConfig {
     ClientConfig {
-        addr: s.addr.to_string(),
-        key: s.client.clone(),
-        peer: s.pubkey,
-        jumps: vec![],
         cipher: Cipher::Aes256Gcm,
         conns,
         local: local.iter().map(|x| x.parse().unwrap()).collect(),
-        remote: vec![],
-        events: Default::default(),
-        verbose: false,
+        ..ClientConfig::new(s.addr.to_string(), s.client.clone(), s.pubkey)
     }
 }
 
@@ -428,7 +424,7 @@ async fn a_clean_control_close_lets_running_streams_finish() {
     let pumping = tokio::spawn(pump(
         r,
         w,
-        vec![conn.into()],
+        vec![Conn::tcp(conn)],
         crypto,
         Budget::new(BUFFER_BUDGET),
     ));
@@ -459,7 +455,7 @@ async fn a_clean_control_close_lets_running_streams_finish() {
 async fn streams_that_outlive_their_session_end_with_its_key_and_the_server() {
     struct Switch(AtomicBool);
     impl Authorize for Switch {
-        async fn permits(&self, _: PublicKey) -> anyhow::Result<Option<Permits>> {
+        async fn permits(&self, _: Question) -> anyhow::Result<Option<Permits>> {
             Ok(self.0.load(Relaxed).then(|| Permits {
                 open: vec!["*".parse().unwrap()],
                 ..Permits::default()
@@ -470,15 +466,14 @@ async fn streams_that_outlive_their_session_end_with_its_key_and_the_server() {
     for dropped in [false, true] {
         let open_to_all = Arc::new(Switch(AtomicBool::new(true)));
         let client = PrivateKey::generate();
-        let server = TunnelServer::bind(ServerConfig::new(
+        let server = TunnelServer::bind(
             "127.0.0.1:0".parse().unwrap(),
-            PrivateKey::generate(),
-            open_to_all.clone(),
-        ))
+            ServerConfig::new(PrivateKey::generate(), open_to_all.clone()),
+        )
         .await
         .unwrap();
         let srv = Srv {
-            addr: server.local_addr(),
+            addr: server.local_addr().unwrap(),
             pubkey: server.public_key(),
             client: client.clone(),
         };

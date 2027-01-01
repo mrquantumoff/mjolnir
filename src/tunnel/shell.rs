@@ -39,7 +39,9 @@ impl Default for WindowSize {
     }
 }
 
-/// What a client asks a server to run.
+/// What a client asks a server to run: by default, a login shell without a
+/// terminal.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellRequest {
     /// Refused unless it is the user the server runs as.

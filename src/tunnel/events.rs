@@ -1,10 +1,11 @@
 //! What a tunnel has to say while it runs.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::conn::Origin;
+use super::error::ErrorKind;
 use crate::keys::PublicKey;
 
 /// Something a tunnel server or client reports. Its `Display` is the line
@@ -14,34 +15,50 @@ use crate::keys::PublicKey;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Server: a session is up.
-    SessionUp { from: SocketAddr, key: PublicKey },
+    #[non_exhaustive]
+    SessionUp { from: Origin, key: PublicKey },
     /// Server: it is over, with an error unless the client closed it.
+    #[non_exhaustive]
     SessionEnded {
-        from: SocketAddr,
+        from: Origin,
         key: PublicKey,
         error: Option<String>,
     },
     /// Server: a key got no session.
+    #[non_exhaustive]
     Refused {
-        from: SocketAddr,
+        from: Origin,
         key: PublicKey,
         why: Refusal,
     },
     /// Server: a connection failed before it came to anything else here.
-    ConnectionFailed { from: SocketAddr, error: String },
+    #[non_exhaustive]
+    ConnectionFailed { from: Origin, error: String },
     /// Server: asking about the key of a live session failed, for the first
     /// time since the last answer. The session goes on for up to
     /// [`Questions::grace`](super::Questions::grace).
+    #[non_exhaustive]
     Unanswered { key: PublicKey, error: String },
 
     /// Client: the session ended, and a new one is tried after `retry_in`.
-    Disconnected { error: String, retry_in: Duration },
+    #[non_exhaustive]
+    Disconnected {
+        kind: ErrorKind,
+        error: String,
+        retry_in: Duration,
+    },
     /// Client: that failed too.
-    ReconnectFailed { error: String, retry_in: Duration },
+    #[non_exhaustive]
+    ReconnectFailed {
+        kind: ErrorKind,
+        error: String,
+        retry_in: Duration,
+    },
     /// Client: a new session is up, with all its forwards.
     Reconnected,
     /// Client: the server stopped listening for the `-R` forward `id`,
     /// counted from 0 in the order given. The rest of the session goes on.
+    #[non_exhaustive]
     ListenerEnded { id: u32, error: String },
 
     /// A line about one stream or listener.
@@ -95,10 +112,14 @@ impl fmt::Display for Event {
             Event::Unanswered { key, error } => {
                 write!(f, "cannot tell if key {key} is still authorized: {error}")
             }
-            Event::Disconnected { error, retry_in } => {
+            Event::Disconnected {
+                error, retry_in, ..
+            } => {
                 write!(f, "session ended: {error}; reconnecting in {retry_in:?}")
             }
-            Event::ReconnectFailed { error, retry_in } => {
+            Event::ReconnectFailed {
+                error, retry_in, ..
+            } => {
                 write!(f, "reconnecting failed: {error}; retrying in {retry_in:?}")
             }
             Event::Reconnected => f.write_str("tunnel up again"),

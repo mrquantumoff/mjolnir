@@ -26,7 +26,7 @@
 //! use std::sync::{Arc, Mutex};
 //!
 //! use mjolnir::tunnel::{
-//!     Authorize, ClientConfig, Permits, ServerConfig, TunnelClient, TunnelServer,
+//!     Authorize, ClientConfig, Permits, Question, ServerConfig, TunnelClient, TunnelServer,
 //! };
 //! use mjolnir::{PrivateKey, PublicKey};
 //!
@@ -34,38 +34,29 @@
 //! struct Guests(Mutex<HashMap<PublicKey, Permits>>);
 //!
 //! impl Authorize for Guests {
-//!     async fn permits(&self, key: PublicKey) -> anyhow::Result<Option<Permits>> {
-//!         Ok(self.0.lock().unwrap().get(&key).cloned())
+//!     async fn permits(&self, question: Question) -> anyhow::Result<Option<Permits>> {
+//!         Ok(self.0.lock().unwrap().get(&question.key).cloned())
 //!     }
 //! }
 //!
 //! # #[tokio::main]
 //! # async fn main() -> anyhow::Result<()> {
 //! let guests = Arc::new(Guests::default());
-//! let server = TunnelServer::bind(ServerConfig::new(
-//!     "127.0.0.1:0".parse()?,
-//!     PrivateKey::generate(),
-//!     guests.clone(),
-//! ))
-//! .await?;
-//! let (addr, server_key) = (server.local_addr(), server.public_key());
+//! let config = ServerConfig::new(PrivateKey::generate(), guests.clone());
+//! let server = TunnelServer::bind("127.0.0.1:0".parse()?, config).await?;
+//! let addr = server.local_addr().expect("it listens");
+//! let server_key = server.public_key();
 //! let handle = server.handle();
 //! let serving = tokio::spawn(server.run());
 //!
 //! // Somebody is let in, and may open one address.
 //! let guest = PrivateKey::generate();
-//! guests.0.lock().unwrap().insert(
-//!     guest.public_key(),
-//!     Permits {
-//!         open: vec!["127.0.0.1:25565".parse()?],
-//!         ..Permits::default()
-//!     },
-//! );
-//! let client = TunnelClient::connect(ClientConfig {
-//!     local: vec!["127.0.0.1:0:127.0.0.1:25565".parse()?],
-//!     ..ClientConfig::new(addr.to_string(), guest.clone(), server_key)
-//! })
-//! .await?;
+//! let mut permits = Permits::default();
+//! permits.open = vec!["127.0.0.1:25565".parse()?];
+//! guests.0.lock().unwrap().insert(guest.public_key(), permits);
+//! let mut config = ClientConfig::new(addr.to_string(), guest.clone(), server_key);
+//! config.local = vec!["127.0.0.1:0:127.0.0.1:25565".parse()?];
+//! let client = TunnelClient::connect(config).await?;
 //! println!("connect to {}", client.local_addrs()[0]);
 //! let session = tokio::spawn(client.run());
 //!
@@ -83,6 +74,7 @@ mod authorize;
 mod client;
 mod conn;
 mod cover;
+mod error;
 mod events;
 mod pace;
 mod proto;
@@ -93,8 +85,10 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-pub use authorize::{Authorize, Authorizer, Questions};
+pub use authorize::{Authorize, Authorizer, Question, Questions};
 pub use client::{Backoff, ClientConfig, Jump, TunnelClient};
+pub use conn::{Conn, Dial, Dialer, Origin};
+pub use error::{Error, ErrorKind};
 pub use events::{Event, Events, Refusal};
 pub use pace::Rate;
 pub use pump::Traffic;

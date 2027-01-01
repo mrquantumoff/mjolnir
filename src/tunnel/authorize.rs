@@ -10,8 +10,32 @@ use anyhow::{Result, anyhow};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{Instant, timeout};
 
+use super::conn::Origin;
 use super::spec::{Permits, Policy};
 use crate::keys::PublicKey;
+
+/// What a server asks its [`Authorize`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct Question {
+    /// The client's key, which the answer is about.
+    pub key: PublicKey,
+    /// Where the connection that raised the question comes from. It is for
+    /// logs and for limits on how often somebody asks: an answer counts for
+    /// every connection with the key, and [`Questions`] may have it
+    /// remembered for them.
+    pub from: Origin,
+}
+
+impl Question {
+    /// For calling an [`Authorize`] in its tests.
+    pub fn new(key: PublicKey, from: impl Into<Origin>) -> Self {
+        Question {
+            key,
+            from: from.into(),
+        }
+    }
+}
 
 /// Says what a client key may do on a [`TunnelServer`](super::TunnelServer).
 ///
@@ -33,14 +57,14 @@ use crate::keys::PublicKey;
 /// use std::sync::Mutex;
 ///
 /// use mjolnir::PublicKey;
-/// use mjolnir::tunnel::{Authorize, Permits};
+/// use mjolnir::tunnel::{Authorize, Permits, Question};
 ///
 /// #[derive(Default)]
 /// struct Guests(Mutex<HashMap<PublicKey, Permits>>);
 ///
 /// impl Authorize for Guests {
-///     async fn permits(&self, key: PublicKey) -> anyhow::Result<Option<Permits>> {
-///         Ok(self.0.lock().unwrap().get(&key).cloned())
+///     async fn permits(&self, question: Question) -> anyhow::Result<Option<Permits>> {
+///         Ok(self.0.lock().unwrap().get(&question.key).cloned())
 ///     }
 /// }
 /// ```
@@ -48,8 +72,7 @@ use crate::keys::PublicKey;
 /// Answers from somewhere else, where asking can fail:
 ///
 /// ```
-/// use mjolnir::PublicKey;
-/// use mjolnir::tunnel::{Authorize, Permits};
+/// use mjolnir::tunnel::{Authorize, Permits, Question};
 ///
 /// struct Remote {
 ///     // An HTTP client, a base URL, a secret.
@@ -65,45 +88,44 @@ use crate::keys::PublicKey;
 /// }
 ///
 /// impl Authorize for Remote {
-///     async fn permits(&self, key: PublicKey) -> anyhow::Result<Option<Permits>> {
-///         let ports = self.ports(&key.to_string()).await?;
+///     async fn permits(&self, question: Question) -> anyhow::Result<Option<Permits>> {
+///         let ports = self.ports(&question.key.to_string()).await?;
 ///         if ports.is_empty() {
 ///             return Ok(None);
 ///         }
 ///         let open = ports.iter().map(|port| format!("127.0.0.1:{port}").parse());
-///         Ok(Some(Permits {
-///             open: open.collect::<Result<_, _>>()?,
-///             ..Permits::default()
-///         }))
+///         let mut permits = Permits::default();
+///         permits.open = open.collect::<Result<_, _>>()?;
+///         Ok(Some(permits))
 ///     }
 /// }
 /// ```
 pub trait Authorize: Send + Sync + 'static {
-    fn permits(&self, key: PublicKey) -> impl Future<Output = Result<Option<Permits>>> + Send;
+    fn permits(&self, question: Question) -> impl Future<Output = Result<Option<Permits>>> + Send;
 }
 
 impl Authorize for Policy {
-    async fn permits(&self, key: PublicKey) -> Result<Option<Permits>> {
+    async fn permits(&self, Question { key, .. }: Question) -> Result<Option<Permits>> {
         Ok(self.keys().contains(&key).then(|| self.for_key(&key)))
     }
 }
 
 /// So whoever changes the answers can keep a handle on them.
 impl<A: Authorize> Authorize for Arc<A> {
-    fn permits(&self, key: PublicKey) -> impl Future<Output = Result<Option<Permits>>> + Send {
-        A::permits(self, key)
+    fn permits(&self, question: Question) -> impl Future<Output = Result<Option<Permits>>> + Send {
+        A::permits(self, question)
     }
 }
 
 type Asked<'a> = Pin<Box<dyn Future<Output = Result<Option<Permits>>> + Send + 'a>>;
 
 trait Erased: Send + Sync {
-    fn permits(&self, key: PublicKey) -> Asked<'_>;
+    fn permits(&self, question: Question) -> Asked<'_>;
 }
 
 impl<A: Authorize> Erased for A {
-    fn permits(&self, key: PublicKey) -> Asked<'_> {
-        Box::pin(Authorize::permits(self, key))
+    fn permits(&self, question: Question) -> Asked<'_> {
+        Box::pin(Authorize::permits(self, question))
     }
 }
 
@@ -128,13 +150,12 @@ impl Authorizer {
 /// use std::time::Duration;
 /// use mjolnir::tunnel::Questions;
 ///
-/// let questions = Questions {
-///     keep_allowed: Duration::from_secs(15),
-///     keep_refused: Duration::from_secs(5),
-///     again: Some(Duration::from_secs(15)),
-///     ..Questions::default()
-/// };
+/// let mut questions = Questions::default();
+/// questions.keep_allowed = Duration::from_secs(15);
+/// questions.keep_refused = Duration::from_secs(5);
+/// questions.again = Some(Duration::from_secs(15));
 /// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Questions {
     /// Questions open at once about keys that want in; more of them wait.
@@ -214,6 +235,7 @@ pub(super) struct Answer {
 /// reach.
 pub(super) struct Live {
     pub key: PublicKey,
+    from: Origin,
     /// Signalled to ask again. Kept until the session is there to hear it.
     pub recheck: Notify,
     /// Signalled to end the session, likewise.
@@ -223,9 +245,10 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn new(key: PublicKey) -> Self {
+    pub fn new(key: PublicKey, from: Origin) -> Self {
         Live {
             key,
+            from,
             recheck: Notify::new(),
             end: Notify::new(),
             refused: watch::Sender::new(false),
@@ -300,7 +323,8 @@ impl Asker {
     async fn ask(&self, live: &Live) -> Result<Answer> {
         let forgotten = self.kept.lock().unwrap().forgotten;
         let asked = Instant::now();
-        let permits = self.authorizer.0.permits(live.key).await?;
+        let question = Question::new(live.key, live.from.clone());
+        let permits = self.authorizer.0.permits(question).await?;
         Ok(self.settle(live, Answer { permits, asked }, forgotten))
     }
 
@@ -386,7 +410,7 @@ mod tests {
     }
 
     impl Authorize for Slow {
-        async fn permits(&self, key: PublicKey) -> Result<Option<Permits>> {
+        async fn permits(&self, Question { key, .. }: Question) -> Result<Option<Permits>> {
             self.asked.fetch_add(1, Relaxed);
             let open = self.open.fetch_add(1, Relaxed) + 1;
             self.most_open.fetch_max(open, Relaxed);
@@ -399,6 +423,10 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    fn from(key: PublicKey) -> Live {
+        Live::new(key, Origin::named("test"))
     }
 
     fn key() -> PublicKey {
@@ -423,7 +451,7 @@ mod tests {
         for _ in 0..3 {
             assert!(
                 asker
-                    .stranger(&Live::new(friend))
+                    .stranger(&from(friend))
                     .await
                     .unwrap()
                     .permits
@@ -431,7 +459,7 @@ mod tests {
             );
             assert!(
                 asker
-                    .stranger(&Live::new(stranger))
+                    .stranger(&from(stranger))
                     .await
                     .unwrap()
                     .permits
@@ -440,24 +468,17 @@ mod tests {
         }
         assert_eq!(slow.asked.load(Relaxed), 2);
         advance(secs(6)).await;
-        asker.stranger(&Live::new(friend)).await.unwrap();
+        asker.stranger(&from(friend)).await.unwrap();
         assert_eq!(slow.asked.load(Relaxed), 2, "an allowed key is kept longer");
-        asker.stranger(&Live::new(stranger)).await.unwrap();
+        asker.stranger(&from(stranger)).await.unwrap();
         assert_eq!(slow.asked.load(Relaxed), 3);
         // A question about a live session is a new one, and its answer
         // replaces the kept one.
         slow.allowed.lock().unwrap().clear();
+        assert!(asker.live(&from(friend)).await.unwrap().permits.is_none());
         assert!(
             asker
-                .live(&Live::new(friend))
-                .await
-                .unwrap()
-                .permits
-                .is_none()
-        );
-        assert!(
-            asker
-                .stranger(&Live::new(friend))
+                .stranger(&from(friend))
                 .await
                 .unwrap()
                 .permits
@@ -476,7 +497,7 @@ mod tests {
         slow.allowed.lock().unwrap().push(friend);
         let early = tokio::spawn({
             let asker = asker.clone();
-            async move { asker.stranger(&Live::new(friend)).await }
+            async move { asker.stranger(&from(friend)).await }
         });
         sleep(Duration::from_millis(50)).await;
         slow.allowed.lock().unwrap().clear();
@@ -484,7 +505,7 @@ mod tests {
         assert!(early.await.unwrap().unwrap().permits.is_some());
         assert!(
             asker
-                .stranger(&Live::new(friend))
+                .stranger(&from(friend))
                 .await
                 .unwrap()
                 .permits
@@ -500,7 +521,7 @@ mod tests {
         });
         let (guest, other) = (key(), key());
         slow.allowed.lock().unwrap().extend([guest, other]);
-        let lives = [guest, guest, guest, other].map(|key| Arc::new(Live::new(key)));
+        let lives = [guest, guest, guest, other].map(|key| Arc::new(from(key)));
         for (id, live) in lives.iter().enumerate() {
             asker.lives.lock().unwrap().insert(id as u64, live.clone());
         }
@@ -536,12 +557,12 @@ mod tests {
         let flood: Vec<_> = (0..100)
             .map(|i| {
                 let (asker, key) = (asker.clone(), keys[i / 10]);
-                tokio::spawn(async move { asker.stranger(&Live::new(key)).await })
+                tokio::spawn(async move { asker.stranger(&from(key)).await })
             })
             .collect();
         // Live sessions don't queue behind it.
         let asked = Instant::now();
-        asker.live(&Live::new(key())).await.unwrap();
+        asker.live(&from(key())).await.unwrap();
         assert!(asked.elapsed() < Duration::from_millis(150));
         for one in flood {
             assert!(one.await.unwrap().unwrap().permits.is_none());
@@ -564,11 +585,11 @@ mod tests {
         for i in 0..MAX_KEPT as u32 + 10 {
             let mut key = [0; 32];
             key[..4].copy_from_slice(&i.to_be_bytes());
-            asker.settle(&Live::new(PublicKey(key)), answer(), 0);
+            asker.settle(&from(PublicKey(key)), answer(), 0);
         }
         assert_eq!(asker.kept.lock().unwrap().answers.len(), MAX_KEPT);
         advance(secs(6)).await;
-        asker.settle(&Live::new(key()), answer(), 0);
+        asker.settle(&from(key()), answer(), 0);
         assert_eq!(asker.kept.lock().unwrap().answers.len(), 1);
     }
 
@@ -576,13 +597,13 @@ mod tests {
     async fn a_question_has_a_deadline() {
         struct Silent;
         impl Authorize for Silent {
-            async fn permits(&self, _: PublicKey) -> Result<Option<Permits>> {
+            async fn permits(&self, _: Question) -> Result<Option<Permits>> {
                 std::future::pending().await
             }
         }
         let asker = Asker::new(Authorizer::new(Silent), Questions::default());
         let asked = Instant::now();
-        let err = asker.stranger(&Live::new(key())).await.unwrap_err();
+        let err = asker.stranger(&from(key())).await.unwrap_err();
         assert_eq!(err.to_string(), "no answer within 5s");
         assert_eq!(asked.elapsed(), secs(5));
     }

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::tunnel::env_allowed;
+use crate::tunnel::{Error, env_allowed};
 pub use sys::{RawMode, errors, input, output, sizes, stdin_is_terminal, terminated};
 
 /// Whatever read this process's output is gone, as in `mjolnir shell ... |
@@ -33,10 +33,13 @@ impl std::error::Error for OutputClosed {}
 
 impl OutputClosed {
     pub fn caused(error: &anyhow::Error) -> bool {
-        error.chain().any(|cause| {
-            let inner = cause.downcast_ref::<io::Error>().and_then(|e| e.get_ref());
-            inner.is_some_and(|inner| inner.is::<OutputClosed>())
-        })
+        let closed = |error: &io::Error| error.get_ref().is_some_and(|e| e.is::<OutputClosed>());
+        error
+            .chain()
+            .any(|cause| match cause.downcast_ref::<Error>() {
+                Some(error) => error.find().is_some_and(closed),
+                None => cause.downcast_ref().is_some_and(closed),
+            })
     }
 }
 

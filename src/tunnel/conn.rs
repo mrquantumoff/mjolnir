@@ -1,32 +1,235 @@
-//! One connection to a tunnel server, whatever carries it.
+//! One connection to a tunnel server, whatever carries it, and how a client
+//! makes them.
 
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use anyhow::Result;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-/// A connection's two halves: a TCP socket's, or those of an in-process
-/// pipe whose far end a jump host's stream carries on.
-pub(crate) struct Conn {
-    pub r: Box<dyn AsyncRead + Unpin + Send>,
-    pub w: Box<dyn AsyncWrite + Unpin + Send>,
+/// A connection between a tunnel client and a server: any two-way stream of
+/// bytes that arrive whole and in order.
+///
+/// mjolnir authenticates and encrypts what passes, so the stream need not.
+/// What it relies on:
+///
+/// - Shutting down the writer ends that direction alone. What was written
+///   before still arrives, and then the peer reads an end of stream.
+/// - Once the peer is gone, reads and writes fail within a minute or so.
+///   mjolnir sends nothing on an idle session and has no timeout for one. TCP
+///   connections have keepalive for this.
+/// - A connection that broke is an error to the reader, not an end of stream.
+/// - Writes wait once a bounded amount is on its way. Otherwise what a slow
+///   peer does not read piles up in memory.
+pub struct Conn {
+    pub(super) r: Box<dyn AsyncRead + Unpin + Send>,
+    pub(super) w: Box<dyn AsyncWrite + Unpin + Send>,
 }
 
-impl From<TcpStream> for Conn {
-    fn from(socket: TcpStream) -> Self {
+impl Conn {
+    pub fn new(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Conn::from_halves(r, w)
+    }
+
+    pub fn from_halves(
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Conn {
+            r: Box::new(reader),
+            w: Box::new(writer),
+        }
+    }
+
+    pub(super) fn tcp(socket: TcpStream) -> Self {
         let _ = socket.set_nodelay(true);
         let (r, w) = socket.into_split();
-        Conn {
-            r: Box::new(r),
-            w: Box::new(w),
+        Conn::from_halves(r, w)
+    }
+}
+
+impl fmt::Debug for Conn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Conn(..)")
+    }
+}
+
+/// A connection the server has taken, until it has said what it is for:
+/// which options suit a socket depends on that.
+pub(super) enum Accepted {
+    Tcp(TcpStream),
+    Other(Conn),
+}
+
+impl AsyncRead for Accepted {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Accepted::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Accepted::Other(c) => Pin::new(&mut c.r).poll_read(cx, buf),
         }
     }
 }
 
-impl From<DuplexStream> for Conn {
-    fn from(pipe: DuplexStream) -> Self {
-        let (r, w) = tokio::io::split(pipe);
-        Conn {
-            r: Box::new(r),
-            w: Box::new(w),
+impl AsyncWrite for Accepted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Accepted::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Accepted::Other(c) => Pin::new(&mut c.w).poll_write(cx, buf),
         }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Accepted::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Accepted::Other(c) => Pin::new(&mut c.w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Accepted::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Accepted::Other(c) => Pin::new(&mut c.w).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Where a connection to a server comes from. Its `Display` is what the
+/// server's events say of it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    Addr(SocketAddr),
+    /// What a program calls the peer of a [`Conn`] that it hands over. When
+    /// too many connections are in their handshake, the server closes one of
+    /// the origin that has the most, so each peer needs a name of its own.
+    Named(Arc<str>),
+}
+
+impl Origin {
+    pub fn named(name: impl Into<Arc<str>>) -> Self {
+        Origin::Named(name.into())
+    }
+
+    /// Who the connections in their handshake are counted by.
+    pub(super) fn source(&self) -> Source {
+        match self {
+            Origin::Addr(addr) => Source::Ip(addr.ip()),
+            Origin::Named(name) => Source::Named(name.clone()),
+        }
+    }
+}
+
+impl From<SocketAddr> for Origin {
+    fn from(addr: SocketAddr) -> Self {
+        Origin::Addr(addr)
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Origin::Addr(addr) => addr.fmt(f),
+            Origin::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Source {
+    Ip(IpAddr),
+    Named(Arc<str>),
+}
+
+/// Makes a client's connections to a server.
+///
+/// A session takes one connection for itself and [`ClientConfig::conns`]
+/// more for each stream, so this is called often, also several times at
+/// once. Every call needs a connection of its own. A call may take 10
+/// seconds.
+///
+/// ```
+/// use anyhow::Result;
+/// use mjolnir::tunnel::{ClientConfig, Conn, Dial, Dialer};
+/// use tokio::net::TcpStream;
+///
+/// /// Goes through an HTTP proxy.
+/// struct Proxy(String);
+///
+/// impl Dial for Proxy {
+///     async fn dial(&self, addr: &str) -> Result<Conn> {
+///         let stream = TcpStream::connect(&self.0).await?;
+///         // ... `CONNECT {addr}`
+/// #       let _ = addr;
+///         Ok(Conn::new(stream))
+///     }
+/// }
+///
+/// # fn example(key: mjolnir::PrivateKey, server: mjolnir::PublicKey) {
+/// let mut config = ClientConfig::new("server.example:7778", key, server);
+/// config.dialer = Dialer::new(Proxy("proxy.example:3128".into()));
+/// # }
+/// ```
+///
+/// [`ClientConfig::conns`]: super::ClientConfig::conns
+pub trait Dial: Send + Sync + 'static {
+    /// Connects to the first server on the way. `addr` is the address of the
+    /// first of [`ClientConfig::jumps`](super::ClientConfig::jumps), or else
+    /// [`ClientConfig::addr`](super::ClientConfig::addr).
+    fn dial(&self, addr: &str) -> impl Future<Output = Result<Conn>> + Send;
+}
+
+/// So a program can keep a handle on it.
+impl<D: Dial> Dial for Arc<D> {
+    fn dial(&self, addr: &str) -> impl Future<Output = Result<Conn>> + Send {
+        D::dial(self, addr)
+    }
+}
+
+type Dialing<'a> = Pin<Box<dyn Future<Output = Result<Conn>> + Send + 'a>>;
+
+pub(super) trait Erased: Send + Sync {
+    fn dial<'a>(&'a self, addr: &'a str) -> Dialing<'a>;
+}
+
+impl<D: Dial> Erased for D {
+    fn dial<'a>(&'a self, addr: &'a str) -> Dialing<'a> {
+        Box::pin(Dial::dial(self, addr))
+    }
+}
+
+/// How a client connects, as [`ClientConfig`](super::ClientConfig) holds it:
+/// over TCP by default, or through any [`Dial`].
+#[derive(Clone, Default)]
+pub struct Dialer(pub(super) Option<Arc<dyn Erased>>);
+
+impl Dialer {
+    pub fn new(dial: impl Dial) -> Self {
+        Dialer(Some(Arc::new(dial)))
+    }
+
+    pub fn tcp() -> Self {
+        Dialer(None)
+    }
+}
+
+impl fmt::Debug for Dialer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            None => "Dialer(tcp)",
+            Some(_) => "Dialer(..)",
+        })
     }
 }
