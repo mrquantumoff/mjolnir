@@ -35,6 +35,9 @@ use crate::wire::{
     HEADER_LEN, Msg, Role, chunk_header, encode_hello, seal_frame,
 };
 
+/// What to send, and where. Made with [`SendConfig::new`], and then changed
+/// field by field.
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize)]
 pub struct SendConfig {
     /// `HOST:PORT` of the receiver.
@@ -60,6 +63,34 @@ pub struct SendConfig {
     pub follow_symlinks: bool,
 }
 
+impl SendConfig {
+    /// `addr` is the receiver's `HOST:PORT`, and `peer` its pinned public
+    /// key. Everything else is as `mjolnir send` has it by default: 8
+    /// connections, chunks of 1 MiB, and permissions as the only metadata.
+    pub fn new(
+        addr: impl Into<String>,
+        key: PrivateKey,
+        peer: PublicKey,
+        paths: Vec<PathBuf>,
+    ) -> Self {
+        SendConfig {
+            addr: addr.into(),
+            key,
+            peer,
+            connections: 8,
+            chunk_size: 1 << 20,
+            cipher: Cipher::default(),
+            threads: 0,
+            paths,
+            hash: false,
+            preserve: Preserve::default(),
+            follow_symlinks: true,
+        }
+    }
+}
+
+/// What a finished [`send`] did.
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize)]
 pub struct SendReport {
     pub files: usize,
@@ -94,6 +125,7 @@ const DATA_IDLE: Duration = Duration::from_secs(60);
 /// Frames per connection being read and sealed ahead of the socket.
 const DEPTH: usize = 4;
 
+/// Sends files and directories, and returns once the receiver has them all.
 pub fn send(cfg: SendConfig, progress: std::sync::Arc<Progress>) -> Result<SendReport> {
     progress.conclude(run(&cfg, &progress))
 }

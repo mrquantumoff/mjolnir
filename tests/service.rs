@@ -245,18 +245,17 @@ fn recv_runs_as_a_service() {
 
     fs::write(base.join("hello.txt"), b"hello, service").unwrap();
     mjolnir::send(
-        SendConfig {
-            addr: listen.clone(),
-            key: sender,
-            peer: receiver_key.parse().unwrap(),
-            connections: 2,
-            chunk_size: 64 << 10,
-            cipher: Cipher::default(),
-            threads: 1,
-            paths: vec![base.join("hello.txt")],
-            hash: false,
-            preserve: Default::default(),
-            follow_symlinks: true,
+        {
+            let mut cfg = SendConfig::new(
+                listen.clone(),
+                sender,
+                receiver_key.parse().unwrap(),
+                vec![base.join("hello.txt")],
+            );
+            cfg.connections = 2;
+            cfg.chunk_size = 64 << 10;
+            cfg.threads = 1;
+            cfg
         },
         Arc::new(Progress::default()),
     )

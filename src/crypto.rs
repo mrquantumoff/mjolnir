@@ -70,6 +70,7 @@ pub const REJECTED: &str = "the receiver rejected the handshake (this sender's k
      --peer is not the receiver's public key, or the receiver runs mjolnir 0.4 or older)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[non_exhaustive]
 pub enum Cipher {
     #[value(name = "aes256gcm")]
     Aes256Gcm,

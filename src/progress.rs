@@ -10,6 +10,7 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Phase {
     Connecting,
     Handshaking,
@@ -80,6 +81,7 @@ impl Default for Progress {
 /// its transfer lasts until the receiver has absorbed each round, and its
 /// verify is the receiver's read-back, which the receiver announces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct PhaseTimes {
     /// Connecting and the handshake (on the sender, also walking the inputs).
     pub connect: Duration,
@@ -95,6 +97,7 @@ pub struct PhaseTimes {
 
 /// A plain copy of [`Progress`] at one instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct ProgressSnapshot {
     pub bytes_done: u64,
     pub bytes_total: u64,
@@ -237,6 +240,7 @@ impl Drop for ActiveConnection<'_> {
 
 /// The error a cancelled transfer returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Cancelled {
     /// This side's `Progress::cancel` was set.
     Local,

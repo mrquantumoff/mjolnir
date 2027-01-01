@@ -55,16 +55,14 @@ struct RunningReceiver {
 }
 
 fn recv_config(key: PrivateKey, authorized: Vec<PublicKey>, out: &Path) -> RecvConfig {
-    RecvConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
+    let mut cfg = RecvConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
         key,
         authorized,
-        out_dir: out.to_owned(),
-        force: false,
-        verify: true,
-        threads: *THREADS,
-        apply: Default::default(),
-    }
+        out.to_owned(),
+    );
+    cfg.threads = *THREADS;
+    cfg
 }
 
 fn start_receiver(key: PrivateKey, authorized: Vec<PublicKey>, out: &Path) -> RunningReceiver {
@@ -176,19 +174,20 @@ impl Send {
     }
 
     fn config(&self, addr: SocketAddr, paths: &[&Path]) -> SendConfig {
-        SendConfig {
-            addr: addr.to_string(),
-            key: self.key.clone(),
-            peer: self.peer,
-            connections: self.connections,
-            chunk_size: self.chunk_size,
-            cipher: self.cipher,
-            threads: self.threads,
-            paths: paths.iter().map(|p| p.to_path_buf()).collect(),
-            hash: self.hash,
-            preserve: self.preserve,
-            follow_symlinks: self.follow_symlinks,
-        }
+        let mut cfg = SendConfig::new(
+            addr.to_string(),
+            self.key.clone(),
+            self.peer,
+            paths.iter().map(|p| p.to_path_buf()).collect(),
+        );
+        cfg.connections = self.connections;
+        cfg.chunk_size = self.chunk_size;
+        cfg.cipher = self.cipher;
+        cfg.threads = self.threads;
+        cfg.hash = self.hash;
+        cfg.preserve = self.preserve;
+        cfg.follow_symlinks = self.follow_symlinks;
+        cfg
     }
 
     fn run(&self, addr: SocketAddr, paths: &[&Path]) -> Result<SendReport> {

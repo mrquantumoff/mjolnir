@@ -38,6 +38,9 @@ use crate::wire::{
     HELLO_LEN, Msg, REJECTED, Role, check_hello, open_frame,
 };
 
+/// Where to receive, from whom, and into what. Made with
+/// [`RecvConfig::new`], and then changed field by field.
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize)]
 pub struct RecvConfig {
     pub listen: SocketAddr,
@@ -56,6 +59,31 @@ pub struct RecvConfig {
     pub apply: ApplyPolicy,
 }
 
+impl RecvConfig {
+    /// A receiver for the senders with the keys in `authorized`. Everything
+    /// else is as `mjolnir recv` has it by default: files that exist are not
+    /// overwritten, and every chunk is read back and checked.
+    pub fn new(
+        listen: SocketAddr,
+        key: PrivateKey,
+        authorized: Vec<PublicKey>,
+        out_dir: impl Into<PathBuf>,
+    ) -> Self {
+        RecvConfig {
+            listen,
+            key,
+            authorized,
+            out_dir: out_dir.into(),
+            force: false,
+            verify: true,
+            threads: 0,
+            apply: ApplyPolicy::default(),
+        }
+    }
+}
+
+/// What a finished transfer did, seen from the receiver.
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize)]
 pub struct RecvReport {
     pub peer: PublicKey,
@@ -88,6 +116,7 @@ pub struct RecvReport {
     pub elapsed: Duration,
 }
 
+/// Receives one transfer. [`Receiver`] can take more, and says its port.
 pub fn recv(cfg: RecvConfig, progress: Arc<Progress>) -> Result<RecvReport> {
     Receiver::bind(cfg)?.run(progress)
 }

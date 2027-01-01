@@ -263,6 +263,7 @@ pub struct AuthorizedKey {
 
 /// An option on an authorized-keys line, as in SSH's `authorized_keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyOption {
     /// `permitopen="HOST:PORT"`: the tunnel server lets this key reach
     /// matching targets with `-L` and `-W`.

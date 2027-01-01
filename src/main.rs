@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use mjolnir::filemap::{ApplyPolicy, Preserve};
+use mjolnir::filemap::Preserve;
 use mjolnir::keys::AuthorizedKey;
 use mjolnir::printable::escape;
 #[cfg(windows)]
@@ -330,19 +330,13 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             if allow.is_empty() {
                 bail!("no authorized sender keys: pass --authorized FILE or --allow KEY");
             }
-            let receiver = Receiver::bind(RecvConfig {
-                listen,
-                key: PrivateKey::load(&key)?,
-                authorized: allow,
-                out_dir: out,
-                force,
-                verify: !no_verify,
-                threads,
-                apply: ApplyPolicy {
-                    allow_special_bits,
-                    allow_owner,
-                },
-            })?;
+            let mut cfg = RecvConfig::new(listen, PrivateKey::load(&key)?, allow, out);
+            cfg.force = force;
+            cfg.verify = !no_verify;
+            cfg.threads = threads;
+            cfg.apply.allow_special_bits = allow_special_bits;
+            cfg.apply.allow_owner = allow_owner;
+            let receiver = Receiver::bind(cfg)?;
             eprintln!("public key {}", receiver.public_key());
             eprintln!("listening on {}", receiver.local_addr());
             let progress = Arc::new(Progress::default());
@@ -382,19 +376,14 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
             no_follow_symlinks,
             paths,
         } => {
-            let cfg = SendConfig {
-                addr,
-                key: PrivateKey::load(&key)?,
-                peer,
-                connections,
-                chunk_size,
-                cipher,
-                threads,
-                paths,
-                hash,
-                preserve,
-                follow_symlinks: !no_follow_symlinks,
-            };
+            let mut cfg = SendConfig::new(addr, PrivateKey::load(&key)?, peer, paths);
+            cfg.connections = connections;
+            cfg.chunk_size = chunk_size;
+            cfg.cipher = cipher;
+            cfg.threads = threads;
+            cfg.hash = hash;
+            cfg.preserve = preserve;
+            cfg.follow_symlinks = !no_follow_symlinks;
             let progress = Arc::new(Progress::default());
             let report = with_progress("sent", &progress, progress_lines, || {
                 mjolnir::send(cfg, progress.clone())

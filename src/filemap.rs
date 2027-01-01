@@ -42,7 +42,9 @@ pub enum EntryKind {
     Dir,
 }
 
-/// What the sender puts in the map (`send --preserve`).
+/// What the sender puts in the map (`send --preserve`): by default,
+/// permissions and nothing else.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preserve {
     pub perms: bool,
@@ -91,6 +93,7 @@ impl FromStr for Preserve {
 }
 
 /// The receiver's guard against a hostile or careless sender.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPolicy {
     /// Keep setuid, setgid, and sticky (`recv --allow-special-bits`).
