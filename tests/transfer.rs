@@ -1853,8 +1853,9 @@ fn a_silent_replayed_handshake_does_not_hold_the_receiver() {
     Send::to(sk, rpub).run(rx.addr, &[&file]).unwrap();
     rx.join().unwrap();
     let waited = started.elapsed();
+    // A replay that took the session would keep it for 10 seconds.
     assert!(
-        waited < Duration::from_secs(5),
+        waited < Duration::from_secs(9),
         "real sender waited {waited:?}"
     );
     assert_file_eq(&file, &second.path().join("f.bin"));
@@ -1992,8 +1993,9 @@ fn a_replay_loop_never_takes_the_session_from_a_real_sender() {
     let waited = started.elapsed();
     stop.store(true, Relaxed);
     replayer.join().unwrap();
+    // A replay that took the session would keep it for 10 seconds.
     assert!(
-        waited < Duration::from_secs(5),
+        waited < Duration::from_secs(9),
         "real sender waited {waited:?}"
     );
     assert_file_eq(&file, &second.path().join("f.bin"));

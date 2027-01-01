@@ -82,7 +82,10 @@ jobs:
 
       - name: Test tunnels over iroh
         if: matrix.test
-        run: cargo test --locked --no-default-features --features _iroh-test-relay --test iroh
+        run: |
+          cargo check --locked --no-default-features --features iroh --all-targets
+          cargo test --locked --doc --no-default-features --features iroh
+          cargo test --locked --no-default-features --features _iroh-test-relay --test iroh
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
