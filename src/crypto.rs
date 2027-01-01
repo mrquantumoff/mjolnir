@@ -378,6 +378,66 @@ impl Initiator {
     }
 }
 
+/// Responder side without I/O, between Noise message 1 and the answer to
+/// it. Nothing may be sent to the peer before its key has been checked.
+pub struct Responder {
+    hs: snow::HandshakeState,
+    /// Message 1's payload, the peer's encapsulation key.
+    ek: Vec<u8>,
+    peer: PublicKey,
+}
+
+impl Responder {
+    /// Reads message 1, which shows the sender's static key.
+    pub fn read(msg1: &[u8], local: &PrivateKey, prologue: &[u8]) -> Result<Self> {
+        let mut hs = builder()
+            .local_private_key(local.as_bytes())?
+            .prologue(prologue)?
+            .build_responder()?;
+        ensure!(
+            msg1.len() != V2_MSG1_LEN,
+            "the sender runs mjolnir 0.4 or older, which this version cannot talk to"
+        );
+        let mut ek = vec![0u8; NOISE_MAX];
+        let n = hs.read_message(msg1, &mut ek).map_err(|_| {
+            anyhow!(
+                "Noise message 1 did not decrypt: the sender did not pin this receiver's public key"
+            )
+        })?;
+        ek.truncate(n);
+        let remote = hs
+            .get_remote_static()
+            .context("Noise message 1 carried no static key")?;
+        let peer = PublicKey(remote.try_into()?);
+        Ok(Responder { hs, ek, peer })
+    }
+
+    pub fn peer(&self) -> PublicKey {
+        self.peer
+    }
+
+    /// Builds message 2 (without its length prefix) and the keys, for a
+    /// peer that may come in.
+    pub fn accept(mut self) -> Result<(Vec<u8>, SessionKeys)> {
+        let ek = EncapsulationKey768::new_from_slice(&self.ek).map_err(|_| {
+            anyhow!("Noise message 1 carried no valid ML-KEM-768 encapsulation key")
+        })?;
+        let (ct, mut kem_secret) = ek.encapsulate();
+        let mut payload = Zeroizing::new([0u8; KEM_CT_LEN + 32]);
+        payload[..KEM_CT_LEN].copy_from_slice(&ct);
+        let master = &mut payload[KEM_CT_LEN..];
+        getrandom::fill(master).map_err(|e| anyhow!("OS random number generator: {e}"))?;
+        let ikm = hybrid_ikm(master, &mut kem_secret);
+        let mut buf = vec![0u8; NOISE_MAX];
+        let n = self.hs.write_message(&*payload, &mut buf)?;
+        buf.truncate(n);
+        Ok((
+            buf,
+            SessionKeys::derive(self.hs.get_handshake_hash(), &*ikm),
+        ))
+    }
+}
+
 /// Responder side without I/O: reads Noise message 1, checks the sender's
 /// static key against `authorized`, and only then builds message 2. Returns
 /// message 2 (without its length prefix), the keys, and the peer's key.
@@ -387,42 +447,13 @@ pub fn respond(
     authorized: &[PublicKey],
     prologue: &[u8],
 ) -> Result<(Vec<u8>, SessionKeys, PublicKey)> {
-    let mut hs = builder()
-        .local_private_key(local.as_bytes())?
-        .prologue(prologue)?
-        .build_responder()?;
-    ensure!(
-        msg1.len() != V2_MSG1_LEN,
-        "the sender runs mjolnir 0.4 or older, which this version cannot talk to"
-    );
-    let mut buf = vec![0u8; NOISE_MAX];
-    let n = hs.read_message(msg1, &mut buf).map_err(|_| {
-        anyhow!(
-            "Noise message 1 did not decrypt: the sender did not pin this receiver's public key"
-        )
-    })?;
-    let remote = hs
-        .get_remote_static()
-        .context("Noise message 1 carried no static key")?;
-    let peer = PublicKey(remote.try_into()?);
+    let responder = Responder::read(msg1, local, prologue)?;
+    let peer = responder.peer();
     if !authorized.contains(&peer) {
         bail!("sender key {peer} is not authorized");
     }
-    let ek = EncapsulationKey768::new_from_slice(&buf[..n])
-        .map_err(|_| anyhow!("Noise message 1 carried no valid ML-KEM-768 encapsulation key"))?;
-    let (ct, mut kem_secret) = ek.encapsulate();
-    let mut payload = Zeroizing::new([0u8; KEM_CT_LEN + 32]);
-    payload[..KEM_CT_LEN].copy_from_slice(&ct);
-    let master = &mut payload[KEM_CT_LEN..];
-    getrandom::fill(master).map_err(|e| anyhow!("OS random number generator: {e}"))?;
-    let ikm = hybrid_ikm(master, &mut kem_secret);
-    let n = hs.write_message(&*payload, &mut buf)?;
-    buf.truncate(n);
-    Ok((
-        buf,
-        SessionKeys::derive(hs.get_handshake_hash(), &*ikm),
-        peer,
-    ))
+    let (msg2, keys) = responder.accept()?;
+    Ok((msg2, keys, peer))
 }
 
 /// The longest Noise message 1 a responder reads.
