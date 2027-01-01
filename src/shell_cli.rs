@@ -12,7 +12,7 @@ use clap::{ArgAction, Args};
 
 use mjolnir::keys::{default_key_path, default_known_hosts_path, known_host_key};
 use mjolnir::printable::escape;
-use mjolnir::tunnel::{self, ForwardSpec, HostPort, Jump, ShellRequest, TunnelClient};
+use mjolnir::tunnel::{self, Events, ForwardSpec, HostPort, Jump, ShellRequest, TunnelClient};
 use mjolnir::{Cipher, PrivateKey, PublicKey, terminal};
 
 /// How `mjolnir shell` exits when it fails itself, as ssh does.
@@ -462,6 +462,7 @@ pub async fn run(mut args: ShellArgs, stopped: impl Future<Output = ()>) -> Resu
         conns: args.connections,
         local: std::mem::take(&mut args.local),
         remote: std::mem::take(&mut args.remote),
+        events: Events::stderr(),
         verbose: args.verbose > 0,
     };
     let work = async {

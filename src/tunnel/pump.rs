@@ -36,6 +36,7 @@ use tokio::time::Instant;
 
 use super::conn::Conn;
 use super::cover::{Cover, MAX_OWED, read_echoed, read_typed, unpad};
+use super::pace::Pace;
 use super::proto::{
     Dir, FRAME_HEADER_LEN, FRAME_MAX, FrameHeader, FrameKind, frame_aad, stream_key,
 };
@@ -81,12 +82,14 @@ impl StreamCrypto {
     }
 }
 
-/// The out-of-order bytes every stream of a process shares, and how many
-/// of them one stream may hold.
+/// What a stream shares with others: the out-of-order bytes of the process,
+/// with how many of them one stream may hold, and its session's byte rate.
 #[derive(Clone)]
 pub(crate) struct Budget {
     shared: Arc<Semaphore>,
     per_stream: Option<usize>,
+    /// Only a server has one.
+    pace: Option<Arc<Pace>>,
 }
 
 impl Budget {
@@ -94,6 +97,14 @@ impl Budget {
         Budget {
             shared: Arc::new(Semaphore::new(bytes / BUDGET_UNIT)),
             per_stream: None,
+            pace: None,
+        }
+    }
+
+    pub(crate) fn paced(self, pace: Arc<Pace>) -> Self {
+        Budget {
+            pace: Some(pace),
+            ..self
         }
     }
 
@@ -260,6 +271,7 @@ where
     let (tx, rx) = mpsc::channel::<Outgoing>(2 * k);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let limit = budget.per_stream.unwrap_or_else(|| reorder_limit(k));
+    let pace = budget.pace.clone();
     let reorder = Arc::new(Reorder::new(k, limit, budget));
     // Set once the peer's data has all been written locally; the writers
     // shut their connections down only then, so the peer's clean end means
@@ -284,8 +296,23 @@ where
         .enumerate()
     {
         let Conn { r, w } = conn;
-        tasks.spawn(write_conn(w, rx.clone(), send, sid, delivered_rx.clone()));
-        tasks.spawn(read_conn(i, r, reorder.clone(), recv, sid, asks.clone()));
+        tasks.spawn(write_conn(
+            w,
+            rx.clone(),
+            send,
+            sid,
+            delivered_rx.clone(),
+            pace.clone(),
+        ));
+        tasks.spawn(read_conn(
+            i,
+            r,
+            reorder.clone(),
+            recv,
+            sid,
+            asks.clone(),
+            pace.clone(),
+        ));
     }
     drop(asks);
     tasks.spawn(write_local(local_w, reorder, delivered));
@@ -350,6 +377,7 @@ async fn write_conn(
     key: FrameKey,
     sid: [u8; 16],
     mut delivered: watch::Receiver<bool>,
+    pace: Option<Arc<Pace>>,
 ) -> Result<Done> {
     for k in 0u64.. {
         // Holding the lock while waiting keeps the queue strictly FIFO across
@@ -358,6 +386,9 @@ async fn write_conn(
         let Some(Outgoing { seq, kind, mut buf }) = next else {
             break;
         };
+        if let Some(pace) = &pace {
+            pace.to_client.take(buf.len()).await;
+        }
         let header = FrameHeader {
             seq,
             kind,
@@ -385,6 +416,7 @@ async fn read_conn(
     key: FrameKey,
     sid: [u8; 16],
     asks: Option<mpsc::Sender<Instant>>,
+    pace: Option<Arc<Pace>>,
 ) -> Result<Done> {
     let mut r = BufReader::with_capacity(FRAME_HEADER_LEN + FRAME_MAX + TAG_LEN, r);
     for k in 0u64.. {
@@ -400,6 +432,9 @@ async fn read_conn(
             .context("stream connection closed mid-frame")?;
         key.open(k, &frame_aad(&sid, &header), &mut body)
             .context("stream frame failed to authenticate")?;
+        if let Some(pace) = &pace {
+            pace.from_client.take(header.len() + body.len()).await;
+        }
         body.truncate(body.len() - TAG_LEN);
         let frame = match h.kind {
             FrameKind::Data => Frame::Data(body),

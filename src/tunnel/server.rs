@@ -5,11 +5,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
-use std::sync::Weak;
-#[cfg(unix)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -17,12 +15,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::authorize::{Asker, Authorize, Authorizer, Questions};
 use super::conn::Conn;
 #[cfg(unix)]
 use super::cover::Cover;
+use super::events::{Event, Events, Refusal};
+use super::pace::{Pace, Rate};
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, HELLO_LEN, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, pump_tcp};
 #[cfg(unix)]
@@ -30,12 +31,12 @@ use super::pump::{pump, pump_covered};
 use super::shell::ShellRequest;
 #[cfg(unix)]
 use super::shell::host::{self, Program, Pty};
-use super::spec::{HostPort, Permits, Policy};
+use super::spec::{HostPort, Permits};
 use super::{
     GATHER_WAIT, HANDSHAKE_DEADLINE, MAX_CONNS, SERVER_STREAM, connect_target, connections, human,
     prepare,
 };
-use crate::crypto::{self, Cipher, NOISE_MSG1_MAX, SessionKeys};
+use crate::crypto::{Cipher, NOISE_MSG1_MAX, Responder, SessionKeys};
 use crate::keys::{PrivateKey, PublicKey};
 use crate::printable::{escape, truncate};
 use crate::wire::ConnKind;
@@ -43,24 +44,81 @@ use crate::wire::ConnKind;
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub key: PrivateKey,
-    /// Authorized client keys and what each may do.
-    pub policy: Policy,
-    /// Log every stream, not only sessions and failures.
+    /// Says which client keys may come in, and what each may do.
+    pub authorize: Authorizer,
+    pub questions: Questions,
+    pub limits: Limits,
+    /// Where to say what happens.
+    pub events: Events,
+    /// Say it of every stream, not only of sessions and failures.
     pub verbose: bool,
+}
+
+impl ServerConfig {
+    /// A server with the default limits that says nothing. See
+    /// [`Authorize`] for who may come in, and [`Questions`] for when that is
+    /// asked.
+    pub fn new(listen: SocketAddr, key: PrivateKey, authorize: impl Authorize) -> Self {
+        ServerConfig {
+            listen,
+            key,
+            authorize: Authorizer::new(authorize),
+            questions: Questions::default(),
+            limits: Limits::default(),
+            events: Events::default(),
+            verbose: false,
+        }
+    }
+}
+
+/// What one server takes on.
+///
+/// ```
+/// use mjolnir::tunnel::{Limits, Rate};
+///
+/// let limits = Limits {
+///     sessions: 1024,
+///     sessions_per_key: 2,
+///     rate: Some(Rate {
+///         bytes_per_sec: 2_000_000,
+///         burst: 8_000_000,
+///     }),
+///     ..Limits::default()
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Sessions at once, counting ones whose control connection has closed
+    /// while their streams finish.
+    pub sessions: usize,
+    /// Sessions one client key may hold at once.
+    pub sessions_per_key: usize,
+    /// Streams one session may have at once, counting ones still starting.
+    pub streams: usize,
+    /// Stream connections one session may have at once, over all its
+    /// streams: what bounds a session's sockets and buffers when streams are
+    /// striped.
+    pub stream_conns: usize,
+    /// How fast the streams of one session together may go, each way. What
+    /// is over it waits, and nothing is lost. [`Permits::rate`] sets another
+    /// one for a key.
+    pub rate: Option<Rate>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            sessions: 256,
+            sessions_per_key: 8,
+            streams: 256,
+            stream_conns: 512,
+            rate: None,
+        }
+    }
 }
 
 /// Connections in their handshake at once. One more evicts one of them.
 const MAX_PENDING: usize = 256;
-/// Sessions the server holds at once, counting ones whose control
-/// connection has closed while their streams finish.
-const MAX_SESSIONS: usize = 256;
-/// Sessions one client key may hold at once.
-const MAX_SESSIONS_PER_KEY: usize = 8;
-/// Streams one session may have at once, counting ones still starting.
-const MAX_STREAMS: usize = 256;
-/// Stream connections one session may have at once, over all its streams:
-/// what bounds a session's sockets and buffers when streams are striped.
-const MAX_SESSION_CONNS: usize = 512;
 /// `-R` listeners one session may hold.
 const MAX_LISTENERS: usize = 64;
 /// Control messages queued for a client at once. A client that stops
@@ -88,8 +146,13 @@ pub struct TunnelServer {
 
 struct Shared {
     key: PrivateKey,
-    policy: Policy,
+    asker: Asker,
+    limits: Limits,
+    events: Events,
     verbose: bool,
+    /// Every key that is being asked about or has a session.
+    lives: Mutex<HashMap<u64, Arc<Live>>>,
+    next_live: AtomicU64,
     /// Live sessions by route, for stream connections to find theirs.
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
     pending: Mutex<Pending>,
@@ -99,8 +162,81 @@ struct Shared {
     session_places: Arc<Semaphore>,
     /// Live sessions per client key.
     sessions_per_key: Mutex<HashMap<PublicKey, usize>>,
-    /// Becomes true when the server stops.
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Stop>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    No,
+    /// The server stops: sessions end, except those whose client has closed
+    /// them and whose streams are finishing.
+    Soon,
+    /// The server is gone, and so is everything of it.
+    Now,
+}
+
+/// A client key from the moment the server asks about it to the end of its
+/// session, for a [`ServerHandle`] to reach.
+struct Live {
+    key: PublicKey,
+    /// Signalled to ask again. Kept until the session is there to hear it.
+    recheck: Notify,
+    /// Signalled to end the session, likewise.
+    end: Notify,
+}
+
+/// A [`Live`]'s place among the server's, freed when dropped.
+struct LivePlace {
+    shared: Arc<Shared>,
+    id: u64,
+    live: Arc<Live>,
+}
+
+impl Drop for LivePlace {
+    fn drop(&mut self) {
+        self.shared.lives.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// Reaches into a running [`TunnelServer`], from any thread. Once the
+/// server is gone it does nothing.
+///
+/// Change what [`Authorize`] answers first, then call one of these.
+#[derive(Clone)]
+pub struct ServerHandle(Weak<Shared>);
+
+impl ServerHandle {
+    /// Asks again about the key's sessions, now. Whatever its new permits
+    /// no longer cover ends: the session, if it has none, or else single
+    /// streams and listeners. An earlier answer is no longer remembered, and
+    /// a handshake that is under way with one is asked about too.
+    pub fn recheck(&self, key: &PublicKey) {
+        self.reach(Some(key), |live| live.recheck.notify_one());
+    }
+
+    /// The same for every key.
+    pub fn recheck_all(&self) {
+        self.reach(None, |live| live.recheck.notify_one());
+    }
+
+    /// Ends every session of the key without asking. Nothing keeps it from
+    /// coming back but what [`Authorize`] says then.
+    pub fn end(&self, key: &PublicKey) {
+        self.reach(Some(key), |live| live.end.notify_one());
+    }
+
+    fn reach(&self, key: Option<&PublicKey>, tell: impl Fn(&Live)) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        // First, so that who is not among the lives yet will ask anew.
+        shared.asker.forget(key);
+        for live in shared.lives.lock().unwrap().values() {
+            if key.is_none_or(|key| live.key == *key) {
+                tell(live);
+            }
+        }
+    }
 }
 
 /// A session's place among the server's and its key's sessions; dropping
@@ -124,6 +260,21 @@ impl Drop for SessionPlace {
 }
 
 impl Shared {
+    fn live(self: &Arc<Self>, key: PublicKey) -> LivePlace {
+        let id = self.next_live.fetch_add(1, Relaxed);
+        let live = Arc::new(Live {
+            key,
+            recheck: Notify::new(),
+            end: Notify::new(),
+        });
+        self.lives.lock().unwrap().insert(id, live.clone());
+        LivePlace {
+            shared: self.clone(),
+            id,
+            live,
+        }
+    }
+
     /// Takes a place for a session of `key`, or says why there is none.
     fn place_session(self: &Arc<Self>, key: PublicKey) -> Result<SessionPlace, &'static str> {
         let server = self
@@ -133,7 +284,7 @@ impl Shared {
             .map_err(|_| "the server has as many sessions as it allows")?;
         let mut per_key = self.sessions_per_key.lock().unwrap();
         let mine = per_key.entry(key).or_insert(0);
-        if *mine >= MAX_SESSIONS_PER_KEY {
+        if *mine >= self.limits.sessions_per_key {
             return Err("this key has as many sessions as the server allows");
         }
         *mine += 1;
@@ -231,10 +382,6 @@ impl Drop for PendingSlot {
 
 impl TunnelServer {
     pub async fn bind(cfg: ServerConfig) -> Result<Self> {
-        ensure!(
-            !cfg.policy.keys().is_empty(),
-            "no authorized client keys: pass --authorized FILE or --allow KEY"
-        );
         let listener = TcpListener::bind(cfg.listen)
             .await
             .with_context(|| format!("listening on {}", cfg.listen))?;
@@ -242,14 +389,20 @@ impl TunnelServer {
             listener,
             shared: Arc::new(Shared {
                 key: cfg.key,
-                policy: cfg.policy,
+                asker: Asker::new(cfg.authorize, cfg.questions),
+                limits: cfg.limits,
+                events: cfg.events,
                 verbose: cfg.verbose,
+                lives: Mutex::new(HashMap::new()),
+                next_live: AtomicU64::new(0),
                 sessions: Mutex::new(HashMap::new()),
                 pending: Mutex::new(Pending::default()),
                 budget: Budget::new(BUFFER_BUDGET),
-                session_places: Arc::new(Semaphore::new(MAX_SESSIONS)),
+                session_places: Arc::new(Semaphore::new(
+                    cfg.limits.sessions.min(Semaphore::MAX_PERMITS),
+                )),
                 sessions_per_key: Mutex::new(HashMap::new()),
-                stop: watch::Sender::new(false),
+                stop: watch::Sender::new(Stop::No),
             }),
         })
     }
@@ -264,8 +417,14 @@ impl TunnelServer {
         self.shared.key.public_key()
     }
 
+    /// To ask again about keys, or to end their sessions, while the server
+    /// runs.
+    pub fn handle(&self) -> ServerHandle {
+        ServerHandle(Arc::downgrade(&self.shared))
+    }
+
     /// Accepts connections until dropped. Each runs on its own task, so a
-    /// slow or hostile peer holds up nobody else, and a failure is logged
+    /// slow or hostile peer holds up nobody else, and a failure is reported
     /// and dropped. Dropping the future ends every session.
     pub async fn run(self) -> Result<()> {
         self.run_until(std::future::pending()).await
@@ -285,7 +444,7 @@ impl TunnelServer {
                 accepted = self.listener.accept() => match accepted {
                     Ok(accepted) => accepted,
                     Err(e) => {
-                        eprintln!("mjolnir: accept failed: {e}");
+                        self.shared.events.note(format_args!("accept failed: {e}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -301,40 +460,47 @@ impl TunnelServer {
             let (shared, alive) = (self.shared.clone(), alive.clone());
             tokio::spawn(async move {
                 if let Err(e) = serve(&shared, stream, from, slot).await {
-                    eprintln!("mjolnir: tunnel connection from {from}: {e:#}");
+                    let error = format!("{e:#}");
+                    shared.events.tell(Event::ConnectionFailed { from, error });
                 }
                 drop(alive);
             });
         }
-        self.shared.stop.send_replace(true);
+        self.shared.stop.send_replace(Stop::Soon);
         drop(alive);
         let _ = timeout(Duration::from_secs(5), all_gone.recv()).await;
         Ok(())
     }
 }
 
-/// Tells every session to end when dropped.
-struct StopOnDrop(watch::Sender<bool>);
+/// Ends everything that is left of the server when dropped.
+struct StopOnDrop(watch::Sender<Stop>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        self.0.send_replace(Stop::Now);
     }
 }
 
 /// What a connection turned out to be once it authenticated.
 enum Admitted {
-    Control {
-        keys: SessionKeys,
-        peer: PublicKey,
-        cipher: Cipher,
-        rx: CtrlRx<()>,
-    },
+    Control(Box<Entrant>),
     Stream {
         session: Arc<Session>,
         stream: u32,
         conn: u32,
     },
+}
+
+/// Who a control connection let in, and its channel.
+struct Entrant {
+    keys: SessionKeys,
+    live: LivePlace,
+    permits: Permits,
+    /// When the question was asked that `permits` answer.
+    asked: Instant,
+    cipher: Cipher,
+    rx: CtrlRx<()>,
 }
 
 /// Runs a connection's handshake within `HANDSHAKE_DEADLINE` of its accept,
@@ -349,32 +515,40 @@ async fn serve(
     prepare(&stream);
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
     let evicted = slot.evicted.clone();
+    let mut stop = shared.stop.subscribe();
+    let stopped = async { drop(stop.wait_for(|&stop| stop != Stop::No).await) };
+    tokio::pin!(stopped);
     let admitted = tokio::select! {
-        r = timeout_at(deadline, admit(shared, &mut stream)) => {
+        r = timeout_at(deadline, admit(shared, &mut stream, from)) => {
             r.map_err(|_| anyhow!("no handshake within {HANDSHAKE_DEADLINE:?}"))??
         }
         () = evicted.notified() => bail!("closed to make room for a newer connection"),
+        () = &mut stopped => return Ok(()),
     };
     drop(slot);
     match admitted {
-        Admitted::Control {
-            keys,
-            peer,
-            cipher,
-            rx,
-        } => control(shared, stream, from, keys, peer, cipher, rx).await,
-        Admitted::Stream {
+        None => Ok(()),
+        Some(Admitted::Control(entrant)) => control(shared, stream, from, *entrant).await,
+        Some(Admitted::Stream {
             session,
             stream: id,
             conn,
-        } => session.attach(id, conn, stream).await,
+        }) => tokio::select! {
+            attached = session.attach(id, conn, stream) => attached,
+            () = stopped => Ok(()),
+        },
     }
 }
 
 /// The preamble and then, by kind, the Noise handshake and the `Hello`, or
 /// the stream challenge and its MAC. Nothing here buffers more than a
-/// fixed few bytes for a peer that has not proven itself.
-async fn admit(shared: &Arc<Shared>, stream: &mut TcpStream) -> Result<Admitted> {
+/// fixed few bytes for a peer that has not proven itself. `None` for a key
+/// that may not come in, which gets no answer.
+async fn admit(
+    shared: &Arc<Shared>,
+    stream: &mut TcpStream,
+    from: SocketAddr,
+) -> Result<Option<Admitted>> {
     let mut preamble = [0u8; 6];
     stream.read_exact(&mut preamble).await?;
     match ConnKind::from_preamble(&preamble)? {
@@ -382,20 +556,37 @@ async fn admit(shared: &Arc<Shared>, stream: &mut TcpStream) -> Result<Admitted>
             let msg1 = proto::read_noise(stream, NOISE_MSG1_MAX)
                 .await
                 .context("reading Noise message 1")?;
-            let (msg2, keys, peer) =
-                crypto::respond(&msg1, &shared.key, shared.policy.keys(), PROLOGUE)?;
+            let responder = Responder::read(&msg1, &shared.key, PROLOGUE)?;
+            let key = responder.peer();
+            // Before the question, so a `ServerHandle` reaches a session
+            // whose answer is out of date before it is up.
+            let live = shared.live(key);
+            let refused = |why| {
+                shared.events.tell(Event::Refused { from, key, why });
+                Ok(None)
+            };
+            let (permits, asked) = match shared.asker.stranger(key).await {
+                Ok(answer) => match answer.permits {
+                    Some(permits) => (permits, answer.asked),
+                    None => return refused(Refusal::NotAuthorized),
+                },
+                Err(e) => return refused(Refusal::Unanswered(format!("{e:#}"))),
+            };
+            let (msg2, keys) = responder.accept()?;
             proto::write_noise(stream, &msg2).await?;
             // Message 1 can be replayed; only the live client can seal
             // `Hello`, which is read unbuffered and at its fixed length.
             let mut rx = CtrlRx::new(&mut *stream, &keys, false);
             let cipher = rx.recv_hello().await?;
             let rx = rx.with_reader(|_| ());
-            Ok(Admitted::Control {
+            Ok(Some(Admitted::Control(Box::new(Entrant {
                 keys,
-                peer,
+                live,
+                permits,
+                asked,
                 cipher,
                 rx,
-            })
+            }))))
         }
         ConnKind::TunnelData => {
             let mut challenge = [0u8; CHALLENGE_LEN];
@@ -416,11 +607,11 @@ async fn admit(shared: &Arc<Shared>, stream: &mut TcpStream) -> Result<Admitted>
                 proto::check_hello(&session.keys, &challenge, id, conn, &mac),
                 "stream connection hello failed to authenticate"
             );
-            Ok(Admitted::Stream {
+            Ok(Some(Admitted::Stream {
                 session,
                 stream: id,
                 conn,
-            })
+            }))
         }
         ConnKind::Control | ConnKind::Data => {
             bail!("a file sender connected, but this port runs `mjolnir tunnel-server`")
@@ -434,11 +625,18 @@ async fn control(
     shared: &Arc<Shared>,
     stream: TcpStream,
     from: SocketAddr,
-    keys: SessionKeys,
-    peer: PublicKey,
-    cipher: Cipher,
-    rx: CtrlRx<()>,
+    entrant: Entrant,
 ) -> Result<()> {
+    let Entrant {
+        keys,
+        live,
+        permits,
+        asked,
+        cipher,
+        rx,
+    } = entrant;
+    let peer = live.live.key;
+    let events = &shared.events;
     // A small send buffer for control replies, so a client that stops
     // reading fills it within a few hundred messages and the writer's own
     // `CTRL_STALL` timeout fires; without it the kernel would buffer the
@@ -449,24 +647,26 @@ async fn control(
     let (r, w) = stream.into_split();
     let mut tx = CtrlTx::new(w, &keys, false);
     let rx = rx.with_reader(|()| BufReader::new(r));
-    if let Err(e) = cipher.ensure_supported() {
-        let why = format!("the server cannot use this cipher: {e}");
-        tx.send(&TunnelMsg::Error {
-            message: why.clone(),
-        })
-        .await?;
-        bail!("session from {from} (key {peer}) refused: {why}");
-    }
-    let place = match shared.place_session(peer) {
+    let place = match cipher.ensure_supported() {
+        Ok(()) => shared.place_session(peer).map_err(String::from),
+        Err(e) => Err(format!("the server cannot use this cipher: {e}")),
+    };
+    let place = match place {
         Ok(place) => place,
         Err(why) => {
             tx.send(&TunnelMsg::Error {
-                message: why.into(),
+                message: why.clone(),
             })
             .await?;
-            bail!("session from {from} (key {peer}) refused: {why}");
+            events.tell(Event::Refused {
+                from,
+                key: peer,
+                why: Refusal::Unable(why),
+            });
+            return Ok(());
         }
     };
+    let pace = Arc::new(Pace::new(permits.rate.or(shared.limits.rate)));
     let (ctrl, ctrl_rx) = mpsc::channel(CTRL_QUEUE);
     let route = proto::route(&keys);
     let session = Arc::new(Session {
@@ -474,9 +674,12 @@ async fn control(
         keys,
         cipher,
         peer,
-        permits: shared.policy.for_key(&peer),
+        permits: watch::Sender::new(permits),
+        limits: shared.limits,
+        events: events.clone(),
         verbose: shared.verbose,
-        budget: shared.budget.clone(),
+        budget: shared.budget.clone().paced(pace.clone()),
+        pace,
         ctrl,
         slots: Mutex::new(Slots::default()),
         closing: watch::Sender::new(false),
@@ -495,20 +698,23 @@ async fn control(
         .lock()
         .unwrap()
         .insert(route, session.clone());
-    eprintln!("mjolnir: tunnel session from {from} (key {peer})");
+    events.tell(Event::SessionUp { from, key: peer });
     let result = async {
         tx.send(&TunnelMsg::Welcome {
             max_conns: MAX_CONNS,
         })
         .await?;
-        session.run(tx, rx, ctrl_rx, shared.stop.subscribe()).await
+        let stop = shared.stop.subscribe();
+        let over = session.watch_over(&shared.asker, &live.live, asked);
+        session.run(tx, rx, ctrl_rx, stop, over).await
     }
     .await;
     shared.sessions.lock().unwrap().remove(&route);
-    match result {
-        Ok(()) => eprintln!("mjolnir: tunnel session from {from} closed"),
-        Err(e) => eprintln!("mjolnir: tunnel session from {from} ended: {e:#}"),
-    }
+    events.tell(Event::SessionEnded {
+        from,
+        key: peer,
+        error: result.err().map(|e| format!("{e:#}")),
+    });
     Ok(())
 }
 
@@ -518,9 +724,13 @@ struct Session {
     keys: SessionKeys,
     cipher: Cipher,
     peer: PublicKey,
-    permits: Permits,
+    /// What the key may do now. Streams and listeners watch this.
+    permits: watch::Sender<Permits>,
+    limits: Limits,
+    events: Events,
     verbose: bool,
     budget: Budget,
+    pace: Arc<Pace>,
     /// Messages for the control writer task. Bounded: senders wait when
     /// the client does not read, so nothing piles up on its behalf.
     ctrl: mpsc::Sender<TunnelMsg>,
@@ -562,6 +772,7 @@ type Registered = (StreamGuard, oneshot::Receiver<Vec<TcpStream>>);
 /// Counts a stream and its connections as in use until dropped.
 struct StreamGuard {
     session: Arc<Session>,
+    stream: u32,
     conns: usize,
 }
 
@@ -569,6 +780,8 @@ impl Drop for StreamGuard {
     fn drop(&mut self) {
         self.session.streams.fetch_sub(1, Relaxed);
         self.session.conns_in_use.fetch_sub(self.conns, Relaxed);
+        // Still there if the stream ended while it waited for connections.
+        self.session.slots.lock().unwrap().map.remove(&self.stream);
     }
 }
 
@@ -582,12 +795,15 @@ impl Drop for Waiting<'_> {
 }
 
 impl Session {
+    /// Serves the session until its client is done with it, `stop` says so,
+    /// or `over` gives a reason.
     async fn run(
         self: &Arc<Self>,
         mut tx: CtrlTx<OwnedWriteHalf>,
         mut rx: CtrlRx<BufReader<OwnedReadHalf>>,
         mut ctrl_rx: mpsc::Receiver<TunnelMsg>,
-        mut stop: watch::Receiver<bool>,
+        mut stop: watch::Receiver<Stop>,
+        over: impl Future<Output = String>,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
         // The writer stops after sending an `Error`, so the session can
@@ -616,47 +832,163 @@ impl Session {
             }
         });
         let mut listeners = HashSet::new();
-        let result = loop {
-            tokio::select! {
-                // The guard `wait_for` returns is not `Send`; drop it here.
-                () = async { drop(stop.wait_for(|&stopped| stopped).await) } => {
-                    break Err(anyhow!("the server is stopping"));
-                }
-                msg = in_rx.recv() => {
-                    let msg = match msg {
-                        Some(Ok(Some(msg))) => msg,
-                        // A clean close: no new streams, but the running
-                        // ones finish on their own terms, so nothing the
-                        // client sent before closing is thrown away.
-                        Some(Ok(None)) => {
-                            self.closing.send_replace(true);
-                            while tasks.join_next().await.is_some() {}
-                            break Ok(());
+        let serving = async {
+            loop {
+                tokio::select! {
+                    msg = in_rx.recv() => {
+                        let msg = match msg {
+                            Some(Ok(Some(msg))) => msg,
+                            // A clean close: no new streams, but the running
+                            // ones finish on their own terms, so nothing the
+                            // client sent before closing is thrown away.
+                            Some(Ok(None)) => {
+                                self.closing.send_replace(true);
+                                while tasks.join_next().await.is_some() {}
+                                break Ok(());
+                            }
+                            Some(Err(e)) => break Err(e),
+                            None => break Err(anyhow!("control reader stopped")),
+                        };
+                        if let Err(e) = self.handle(msg, &mut tasks, &mut listeners).await {
+                            self.say_goodbye(format!("{e:#}"), &mut writer).await;
+                            break Err(e);
                         }
-                        Some(Err(e)) => break Err(e),
-                        None => break Err(anyhow!("control reader stopped")),
-                    };
-                    if let Err(e) = self.handle(msg, &mut tasks, &mut listeners).await {
-                        let error = TunnelMsg::Error { message: format!("{e:#}") };
-                        let _ = timeout(Duration::from_secs(1), self.ctrl.send(error)).await;
-                        let _ = timeout(Duration::from_secs(1), &mut writer).await;
-                        break Err(e);
                     }
+                    done = &mut writer => {
+                        break match done {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) => Err(e.context("writing the control connection")),
+                            Err(e) => Err(anyhow!("control writer failed: {e}")),
+                        };
+                    }
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 }
-                done = &mut writer => {
-                    break match done {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(e.context("writing the control connection")),
-                        Err(e) => Err(anyhow!("control writer failed: {e}")),
-                    };
-                }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        };
+        let stopped = async {
+            let now = |stop: &Stop| match stop {
+                Stop::No => false,
+                Stop::Soon => !*self.closing.borrow(),
+                Stop::Now => true,
+            };
+            // The guard `wait_for` returns is not `Send`; drop it here.
+            drop(stop.wait_for(now).await)
+        };
+        // Beside the serving, which may wait for a client that does not
+        // read, or for streams that take their time to finish.
+        let mut told = None;
+        let result = tokio::select! {
+            result = serving => result,
+            () = stopped => Err(anyhow!("the server is stopping")),
+            why = over => {
+                told = Some(why.clone());
+                Err(anyhow!(why))
             }
         };
         reader.abort();
-        writer.abort();
         tasks.shutdown().await;
+        if let Some(why) = told {
+            self.say_goodbye(why, &mut writer).await;
+        }
+        writer.abort();
         result
+    }
+
+    /// Tells the client why the session ends, if it listens.
+    async fn say_goodbye(&self, message: String, writer: &mut JoinHandle<Result<()>>) {
+        let error = TunnelMsg::Error { message };
+        let _ = timeout(Duration::from_secs(1), self.ctrl.send(error)).await;
+        let _ = timeout(Duration::from_secs(1), writer).await;
+    }
+
+    /// Asks about the session's key again, when it is time and when a
+    /// [`ServerHandle`] says so, and applies what it may do now. Returns
+    /// once the session has to end, with the reason. `asked` is when the
+    /// answer it started with was asked for.
+    async fn watch_over(&self, asker: &Asker, live: &Live, asked: Instant) -> String {
+        let ended = async {
+            live.end.notified().await;
+            "the server ended this session".into()
+        };
+        let asking = async {
+            let mut failing = None;
+            let mut next = asker.questions.next(asked);
+            loop {
+                let due = async {
+                    match next {
+                        Some(next) => tokio::time::sleep_until(next).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = due => {}
+                    () = live.recheck.notified() => {}
+                }
+                match asker.live(self.peer).await {
+                    Ok(answer) => {
+                        let Some(permits) = answer.permits else {
+                            return "this key is no longer authorized".into();
+                        };
+                        self.permit(permits);
+                        failing = None;
+                        next = asker.questions.next(answer.asked);
+                    }
+                    Err(e) => {
+                        if failing.is_none() {
+                            self.events.tell(Event::Unanswered {
+                                key: self.peer,
+                                error: format!("{e:#}"),
+                            });
+                        }
+                        let since = *failing.get_or_insert_with(Instant::now);
+                        next = asker.questions.retry(since);
+                        if next.is_none() {
+                            return "the server could not tell for too long if this key is still authorized".into();
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            why = ended => why,
+            why = asking => why,
+        }
+    }
+
+    /// Replaces what the key may do. Streams and listeners that are no
+    /// longer covered see it and end.
+    fn permit(&self, permits: Permits) {
+        self.pace.set(permits.rate.or(self.limits.rate));
+        self.permits.send_if_modified(|now| {
+            let changed = *now != permits;
+            *now = permits;
+            changed
+        });
+    }
+
+    /// Runs `work` as long as the key's permits cover it. `false` if they
+    /// stopped to, which drops it.
+    async fn while_permitted(
+        &self,
+        covered: impl Fn(&Permits) -> bool,
+        work: impl Future<Output = ()>,
+    ) -> bool {
+        let mut permits = self.permits.subscribe();
+        tokio::select! {
+            () = work => true,
+            () = async { drop(permits.wait_for(|now| !covered(now)).await) } => false,
+        }
+    }
+
+    /// Says that a stream was ended by new permits.
+    async fn cut_off(&self, stream: u32, what: &str) {
+        let why = format!("{what} no longer permitted for this key");
+        self.events.forward(format_args!(
+            "stream {stream} from {}: {}",
+            self.peer,
+            shown(&why)
+        ));
+        let _ = self.close(stream, why).await;
     }
 
     /// Handles one control message.
@@ -674,7 +1006,7 @@ impl Session {
                 conns,
             } => {
                 let target = host_port(host, port)?;
-                let permitted = if self.permits.may_open(&target) {
+                let permitted = if self.permits.borrow().may_open(&target) {
                     Ok(())
                 } else {
                     Err(format!("{target} is not permitted for this key"))
@@ -685,9 +1017,14 @@ impl Session {
                 };
                 let session = self.clone();
                 tasks.spawn(async move {
-                    session
-                        .open_stream(guard, stream, target, conns, ready)
-                        .await
+                    let work =
+                        session
+                            .clone()
+                            .open_stream(guard, stream, target.clone(), conns, ready);
+                    let covered = |now: &Permits| now.may_open(&target);
+                    if !session.while_permitted(covered, work).await {
+                        session.cut_off(stream, &format!("{target} is")).await;
+                    }
                 });
             }
             TunnelMsg::Shell {
@@ -699,7 +1036,7 @@ impl Session {
                 tty,
                 obscure,
             } => {
-                let permitted = if !self.permits.shell {
+                let permitted = if !self.permits.borrow().shell {
                     Err("shells are not permitted for this key".into())
                 } else if cfg!(not(unix)) {
                     Err("this server runs on Windows and cannot run shells".into())
@@ -731,9 +1068,12 @@ impl Session {
                 {
                     let session = self.clone();
                     tasks.spawn(async move {
-                        session
-                            .run_shell(stream, request, conns, output, errors)
-                            .await
+                        let work = session
+                            .clone()
+                            .run_shell(stream, request, conns, output, errors);
+                        if !session.while_permitted(|now| now.shell, work).await {
+                            session.cut_off(stream, "shells are").await;
+                        }
                     });
                 }
                 #[cfg(not(unix))]
@@ -766,7 +1106,7 @@ impl Session {
                     Err(format!(
                         "asks for {conns} connections; the server allows 1 to {MAX_CONNS}"
                     ))
-                } else if !self.permits.may_listen(&bind) {
+                } else if !self.permits.borrow().may_listen(&bind) {
                     Err(format!("listening on {bind} is not permitted for this key"))
                 } else {
                     bind_listener(&bind)
@@ -776,7 +1116,8 @@ impl Session {
                 match checked {
                     Ok(listener) => {
                         let addr = listener.local_addr()?;
-                        eprintln!("mjolnir: {} listens on {addr}", self.peer);
+                        self.events
+                            .forward(format_args!("{} listens on {addr}", self.peer));
                         listeners.insert(id);
                         self.send(TunnelMsg::Listening {
                             id,
@@ -784,20 +1125,28 @@ impl Session {
                         })
                         .await?;
                         let session = self.clone();
-                        tasks.spawn(async move { session.listen(id, listener, conns).await });
+                        tasks.spawn(async move {
+                            let work = session.clone().listen(id, listener, conns);
+                            let covered = |now: &Permits| now.may_listen(&bind);
+                            if !session.while_permitted(covered, work).await {
+                                let message = format!(
+                                    "listening on {bind} is no longer permitted for this key"
+                                );
+                                let _ = session.listener_failed(id, message).await;
+                            }
+                        });
                     }
                     Err(message) => {
-                        eprintln!("mjolnir: listener from {}: {}", self.peer, shown(&message));
-                        self.send(TunnelMsg::ListenFailed { id, message }).await?;
+                        self.listener_failed(id, message).await?;
                     }
                 }
             }
             TunnelMsg::Close { stream, message } => {
                 if self.verbose {
-                    eprintln!(
-                        "mjolnir: stream {stream}: the client gave up: {}",
+                    self.events.forward(format_args!(
+                        "stream {stream}: the client gave up: {}",
                         shown(&message)
-                    );
+                    ));
                 }
                 // Dropping the slot tells the stream's task to stop.
                 self.slots.lock().unwrap().map.remove(&stream);
@@ -833,16 +1182,29 @@ impl Session {
                 "asks for {bad} connections; the server allows 1 to {MAX_CONNS}"
             ));
         }
-        if self.streams.load(Relaxed) + conns.len() > MAX_STREAMS {
-            return Err(format!("at most {MAX_STREAMS} streams per session"));
+        if self.streams.load(Relaxed) + conns.len() > self.limits.streams {
+            return Err(format!(
+                "at most {} streams per session",
+                self.limits.streams
+            ));
         }
         let asked: u32 = conns.iter().sum();
-        if self.conns_in_use.load(Relaxed) + asked as usize > MAX_SESSION_CONNS {
+        if self.conns_in_use.load(Relaxed) + asked as usize > self.limits.stream_conns {
             return Err(format!(
-                "at most {MAX_SESSION_CONNS} stream connections per session, over all its streams"
+                "at most {} stream connections per session, over all its streams",
+                self.limits.stream_conns
             ));
         }
         Ok(())
+    }
+
+    async fn listener_failed(&self, id: u32, message: String) -> Result<()> {
+        self.events.forward(format_args!(
+            "listener from {}: {}",
+            self.peer,
+            shown(&message)
+        ));
+        self.send(TunnelMsg::ListenFailed { id, message }).await
     }
 
     async fn close(&self, stream: u32, message: String) -> Result<()> {
@@ -884,11 +1246,11 @@ impl Session {
         match registered {
             Ok(registered) => Ok(Some(registered)),
             Err(why) => {
-                eprintln!(
-                    "mjolnir: stream {first} from {}: {}",
+                self.events.forward(format_args!(
+                    "stream {first} from {}: {}",
                     self.peer,
                     shown(&why)
-                );
+                ));
                 self.close(first, why).await?;
                 Ok(None)
             }
@@ -912,6 +1274,7 @@ impl Session {
         (
             StreamGuard {
                 session: self.clone(),
+                stream,
                 conns: conns as usize,
             },
             rx,
@@ -927,7 +1290,7 @@ impl Session {
         let mut socket = Some(socket);
         let _waiting = Waiting(self);
         ensure!(
-            self.waiting.fetch_add(1, Relaxed) < MAX_SESSION_CONNS,
+            self.waiting.fetch_add(1, Relaxed) < self.limits.stream_conns,
             "stream {stream}: too many connections are waiting for their Open"
         );
         loop {
@@ -982,7 +1345,8 @@ impl Session {
             Err(_) => {
                 self.slots.lock().unwrap().map.remove(&stream);
                 let why = format!("its {} did not arrive", connections(conns));
-                eprintln!("mjolnir: stream {stream} ({what}): {why}");
+                self.events
+                    .forward(format_args!("stream {stream} ({what}): {why}"));
                 let _ = self.close(stream, why).await;
                 None
             }
@@ -1007,25 +1371,28 @@ impl Session {
         let sockets = match admit_all(sockets).await {
             Ok(sockets) => sockets,
             Err(e) => {
-                eprintln!("mjolnir: stream {stream} ({what}): {e}");
+                self.events
+                    .forward(format_args!("stream {stream} ({what}): {e}"));
                 return;
             }
         };
         if self.verbose {
-            eprintln!(
-                "mjolnir: stream {stream} ({what}) open, {}",
+            self.events.forward(format_args!(
+                "stream {stream} ({what}) open, {}",
                 connections(conns)
-            );
+            ));
         }
         let crypto = StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);
         match pump_tcp(local, guard, sockets, crypto, self.budget.clone()).await {
-            Ok(t) if self.verbose => eprintln!(
-                "mjolnir: stream {stream} ({what}) closed, {} to the client, {} from it",
+            Ok(t) if self.verbose => self.events.forward(format_args!(
+                "stream {stream} ({what}) closed, {} to the client, {} from it",
                 human(t.sent),
                 human(t.received)
-            ),
+            )),
             Ok(_) => {}
-            Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
+            Err(e) => self
+                .events
+                .forward(format_args!("stream {stream} ({what}) aborted: {e:#}")),
         }
     }
 
@@ -1062,7 +1429,8 @@ impl Session {
             Ok(program) => program,
             Err(e) => {
                 let why = format!("{e:#}");
-                eprintln!("mjolnir: stream {stream} ({what}): {why}");
+                self.events
+                    .forward(format_args!("stream {stream} ({what}): {why}"));
                 let _ = self.close(stream, why).await;
                 return;
             }
@@ -1079,7 +1447,8 @@ impl Session {
         let _terminal = pty
             .as_ref()
             .map(|pty| Terminal::register(&self, stream, pty));
-        eprintln!("mjolnir: stream {stream} ({what}) started");
+        self.events
+            .forward(format_args!("stream {stream} ({what}) started"));
         let crypto =
             |stream, conns| StreamCrypto::new(&self.keys, self.cipher, stream, conns, false);
         let main = async {
@@ -1121,12 +1490,14 @@ impl Session {
             gone = gone => gone,
         };
         match ended {
-            Ok((t, (), status)) => eprintln!(
-                "mjolnir: stream {stream} ({what}) exited with {status}, {} to the client, {} from it",
+            Ok((t, (), status)) => self.events.forward(format_args!(
+                "stream {stream} ({what}) exited with {status}, {} to the client, {} from it",
                 human(t.sent),
                 human(t.received)
-            ),
-            Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
+            )),
+            Err(e) => self
+                .events
+                .forward(format_args!("stream {stream} ({what}) aborted: {e:#}")),
         }
     }
 
@@ -1150,7 +1521,8 @@ impl Session {
             Err(e) => {
                 self.slots.lock().unwrap().map.remove(&stream);
                 let why = format!("{e:#}");
-                eprintln!("mjolnir: stream {stream} ({what}): {why}");
+                self.events
+                    .forward(format_args!("stream {stream} ({what}): {why}"));
                 let _ = self.close(stream, why).await;
                 return;
             }
@@ -1176,7 +1548,7 @@ impl Session {
                     let (socket, from) = match accepted {
                         Ok(a) => a,
                         Err(e) => {
-                            eprintln!("mjolnir: listener {id}: accept failed: {e}");
+                            self.events.forward(format_args!("listener {id}: accept failed: {e}"));
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         }
@@ -1184,12 +1556,12 @@ impl Session {
                     // Armed first, so a refused connection is reset too.
                     let guard = ResetGuard::new(&socket);
                     if let Err(why) = self.may_start(&[conns]) {
-                        eprintln!("mjolnir: listener {id}: dropping {from}: {why}");
+                        self.events.forward(format_args!("listener {id}: dropping {from}: {why}"));
                         continue;
                     }
                     prepare(&socket);
                     let Some(stream) = next_server_stream(&self.next_server_stream) else {
-                        eprintln!("mjolnir: listener {id}: dropping {from}: this session has used every stream id; reconnect to start a new session");
+                        self.events.forward(format_args!("listener {id}: dropping {from}: this session has used every stream id; reconnect to start a new session"));
                         continue;
                     };
                     // Server streams are made before the client hears of

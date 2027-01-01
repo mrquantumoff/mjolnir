@@ -15,7 +15,9 @@ use mjolnir::keys::AuthorizedKey;
 use mjolnir::printable::escape;
 #[cfg(windows)]
 use mjolnir::service::{self, ServiceName};
-use mjolnir::tunnel::{self, Backoff, ForwardSpec, HostPort, Jump, Pattern, Permits, Policy};
+use mjolnir::tunnel::{
+    self, Backoff, Events, ForwardSpec, HostPort, Jump, Pattern, Permits, Policy,
+};
 use mjolnir::{
     Cipher, Phase, PhaseTimes, PrivateKey, Progress, PublicKey, Receiver, RecvConfig, RecvReport,
     SendConfig, load_authorized_entries, parse_size, shutdown, terminal, transfer_keys, web,
@@ -443,6 +445,7 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 conns: connections,
                 local,
                 remote,
+                events: Events::stderr(),
                 verbose,
             };
             block_on(async move {
@@ -511,12 +514,17 @@ fn run(cmd: Cmd, progress_lines: bool) -> Result<()> {
                 shell: permit_shell,
                 #[cfg(not(unix))]
                 shell: false,
+                rate: None,
             };
+            let key = PrivateKey::load(&key)?;
+            let policy = Policy::new(&entries, defaults)?;
+            if policy.keys().is_empty() {
+                bail!("no authorized client keys: pass --authorized FILE or --allow KEY");
+            }
             let cfg = tunnel::ServerConfig {
-                listen,
-                key: PrivateKey::load(&key)?,
-                policy: Policy::new(&entries, defaults)?,
+                events: Events::stderr(),
                 verbose,
+                ..tunnel::ServerConfig::new(listen, key, policy)
             };
             block_on(async move {
                 let server = tunnel::TunnelServer::bind(cfg).await?;

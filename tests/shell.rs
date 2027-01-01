@@ -4,13 +4,15 @@
 
 use std::net::SocketAddr;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::Result;
 use mjolnir::keys::{AuthorizedKey, KeyOption};
 use mjolnir::tunnel::{
-    ClientConfig, Jump, Permits, Policy, ServerConfig, ShellRequest, TunnelClient, TunnelServer,
-    WindowSize,
+    Authorize, ClientConfig, Events, Jump, Permits, Policy, ServerConfig, ShellRequest,
+    TunnelClient, TunnelServer, WindowSize,
 };
 use mjolnir::{Cipher, PrivateKey, PublicKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -31,10 +33,13 @@ async fn serve(client: &PrivateKey, options: Vec<KeyOption>, defaults: Permits) 
         options,
     };
     let server = TunnelServer::bind(ServerConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        key: PrivateKey::generate(),
-        policy: Policy::new(&[entry], defaults).unwrap(),
+        events: Events::stderr(),
         verbose: true,
+        ..ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            PrivateKey::generate(),
+            Policy::new(&[entry], defaults).unwrap(),
+        )
     })
     .await
     .unwrap();
@@ -57,6 +62,7 @@ fn cfg(server: &Server, key: &PrivateKey, conns: u32) -> ClientConfig {
         conns,
         local: vec![],
         remote: vec![],
+        events: Events::stderr(),
         verbose: true,
     }
 }
@@ -367,13 +373,57 @@ async fn losing_the_client_hangs_up_on_the_program() {
     }
 }
 
+/// Taking `shell` from a key hangs up on what it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_ends_when_its_permit_is_taken_back() {
+    struct Shells(AtomicBool);
+    impl Authorize for Shells {
+        async fn permits(&self, _: PublicKey) -> Result<Option<Permits>> {
+            Ok(Some(Permits {
+                shell: self.0.load(Relaxed),
+                ..Permits::default()
+            }))
+        }
+    }
+    let key = PrivateKey::generate();
+    for tty in [false, true] {
+        let shells = Arc::new(Shells(AtomicBool::new(true)));
+        let server = TunnelServer::bind(ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            PrivateKey::generate(),
+            shells.clone(),
+        ))
+        .await
+        .unwrap();
+        let (addr, handle) = (server.local_addr(), server.handle());
+        let at = Server {
+            addr,
+            key: server.public_key(),
+        };
+        tokio::spawn(server.run());
+        let mut run = start(cfg(&at, &key, 1), request("echo $$; sleep 1000", tty)).await;
+        let pid = run.read_until("\n").await.trim().parse().unwrap();
+        shells.0.store(false, Relaxed);
+        handle.recheck(&key.public_key());
+        let ended = timeout(LIMIT, run.status).await.unwrap().unwrap();
+        assert!(ended.is_err());
+        timeout(LIMIT, async {
+            while alive(pid) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("what it ran goes on");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shell_needs_its_permit() {
     let key = PrivateKey::generate();
     let everything = Permits {
         open: vec!["*".parse().unwrap()],
         listen: vec!["*".parse().unwrap()],
-        shell: false,
+        ..Permits::default()
     };
     let server = serve(&key, vec![], everything).await;
     for tty in [false, true] {

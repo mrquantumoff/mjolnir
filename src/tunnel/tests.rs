@@ -2,6 +2,8 @@
 //! handshake pool, replayed handshakes, and peers that break the rules.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -11,7 +13,7 @@ use tokio::time::{sleep, timeout};
 
 use super::proto::{self, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{BUFFER_BUDGET, Budget, StreamCrypto, pump};
-use super::{ClientConfig, Permits, Policy, ServerConfig, TunnelClient, TunnelServer};
+use super::{Authorize, ClientConfig, Permits, Policy, ServerConfig, TunnelClient, TunnelServer};
 use crate::crypto::{Cipher, Initiator, NOISE_MSG_MAX, SessionKeys};
 use crate::keys::{AuthorizedKey, PrivateKey, PublicKey};
 use crate::wire::ConnKind;
@@ -58,16 +60,15 @@ async fn start_server_with_keys(
         Permits {
             open: open.iter().map(|p| p.parse().unwrap()).collect(),
             listen: listen.iter().map(|p| p.parse().unwrap()).collect(),
-            shell: false,
+            ..Permits::default()
         },
     )
     .unwrap();
-    let server = TunnelServer::bind(ServerConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        key: PrivateKey::generate(),
+    let server = TunnelServer::bind(ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        PrivateKey::generate(),
         policy,
-        verbose: false,
-    })
+    ))
     .await
     .unwrap();
     let (addr, pubkey) = (server.local_addr(), server.public_key());
@@ -90,6 +91,7 @@ fn cfg(s: &Srv, conns: u32, local: &[String]) -> ClientConfig {
         conns,
         local: local.iter().map(|x| x.parse().unwrap()).collect(),
         remote: vec![],
+        events: Default::default(),
         verbose: false,
     }
 }
@@ -449,6 +451,60 @@ async fn a_clean_control_close_lets_running_streams_finish() {
     app.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
     timeout(LIMIT, pumping).await.unwrap().unwrap().unwrap();
+}
+
+/// What a client left running when it closed its session still ends when
+/// its key is taken out, or the server is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_that_outlive_their_session_end_with_its_key_and_the_server() {
+    struct Switch(AtomicBool);
+    impl Authorize for Switch {
+        async fn permits(&self, _: PublicKey) -> anyhow::Result<Option<Permits>> {
+            Ok(self.0.load(Relaxed).then(|| Permits {
+                open: vec!["*".parse().unwrap()],
+                ..Permits::default()
+            }))
+        }
+    }
+    let echo = echo_server().await;
+    for dropped in [false, true] {
+        let open_to_all = Arc::new(Switch(AtomicBool::new(true)));
+        let client = PrivateKey::generate();
+        let server = TunnelServer::bind(ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            PrivateKey::generate(),
+            open_to_all.clone(),
+        ))
+        .await
+        .unwrap();
+        let srv = Srv {
+            addr: server.local_addr(),
+            pubkey: server.public_key(),
+            client: client.clone(),
+        };
+        let handle = server.handle();
+        let serving = tokio::spawn(server.run());
+        let (mut tx, rx, keys) = raw_session(&srv).await;
+        tx.send(&open(1, "127.0.0.1").clone_with_port(echo.port()))
+            .await
+            .unwrap();
+        let mut conn = raw_stream_conn(srv.addr, &keys, 1, 0).await;
+        assert_eq!(conn.read_u8().await.unwrap(), proto::ADMITTED);
+        drop((tx, rx));
+        let mut byte = [0; 1];
+        let quiet = timeout(Duration::from_millis(300), conn.read(&mut byte)).await;
+        assert!(quiet.is_err(), "the clean close cut the stream off");
+        if dropped {
+            serving.abort();
+        } else {
+            open_to_all.0.store(false, Relaxed);
+            handle.recheck(&client.public_key());
+        }
+        let t0 = Instant::now();
+        let closed = timeout(LIMIT, until_closed(conn, t0)).await.unwrap();
+        assert!(closed < Duration::from_secs(3), "{closed:?}");
+        serving.abort();
+    }
 }
 
 /// A client that sends requests but never reads the replies: the server

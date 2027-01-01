@@ -16,11 +16,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use super::conn::Conn;
 use super::cover::Cover;
+use super::events::{Event, Events};
 use super::proto::{self, ADMITTED, CHALLENGE_LEN, CtrlRx, CtrlTx, PROLOGUE, TunnelMsg};
 use super::pump::{
     BUFFER_BUDGET, Budget, ResetGuard, StreamCrypto, Traffic, pump, pump_covered, pump_tcp,
@@ -56,8 +57,69 @@ pub struct ClientConfig {
     pub local: Vec<ForwardSpec>,
     /// `-R`: listen on the server, connect from here.
     pub remote: Vec<ForwardSpec>,
-    /// Log every stream, not only failures.
+    /// Where to say what happens.
+    pub events: Events,
+    /// Say it of every stream, not only of failures.
     pub verbose: bool,
+}
+
+impl ClientConfig {
+    /// A client without forwards that says nothing. `addr` is the server's
+    /// `HOST:PORT`, and `peer` its pinned public key.
+    ///
+    /// Publishes a local port on a server that only some may reach, through
+    /// another one both sides can connect to:
+    ///
+    /// ```no_run
+    /// use mjolnir::tunnel::{Backoff, ClientConfig, Event, Events, Jump, TunnelClient};
+    /// use mjolnir::{PrivateKey, PublicKey};
+    ///
+    /// # async fn example(
+    /// #     key: PrivateKey, relay: PublicKey, server: PublicKey,
+    /// #     stop: impl Future<Output = ()>,
+    /// # ) -> anyhow::Result<()> {
+    /// // The one who publishes: port 20000 of the relay leads to port 4000 here.
+    /// let client = TunnelClient::connect(ClientConfig {
+    ///     remote: vec!["127.0.0.1:20000:127.0.0.1:4000".parse()?],
+    ///     events: Events::new(|event| match event {
+    ///         Event::Disconnected { retry_in, .. } => println!("again in {retry_in:?}"),
+    ///         Event::Reconnected => println!("back"),
+    ///         _ => {}
+    ///     }),
+    ///     ..ClientConfig::new("relay.example:7780", key.clone(), relay)
+    /// })
+    /// .await?;
+    /// client.run_reconnecting(Backoff::default(), stop).await;
+    ///
+    /// // The one who connects: the mjolnir server on that port is the other
+    /// // end of the session, and the relay cannot read it.
+    /// let client = TunnelClient::connect(ClientConfig {
+    ///     jumps: vec![Jump {
+    ///         addr: "relay.example:7780".parse()?,
+    ///         peer: relay,
+    ///     }],
+    ///     local: vec!["127.0.0.1:0:127.0.0.1:25565".parse()?],
+    ///     ..ClientConfig::new("127.0.0.1:20000", key, server)
+    /// })
+    /// .await?;
+    /// println!("connect to {}", client.local_addrs()[0]);
+    /// client.run().await
+    /// # }
+    /// ```
+    pub fn new(addr: impl Into<String>, key: PrivateKey, peer: PublicKey) -> Self {
+        ClientConfig {
+            addr: addr.into(),
+            key,
+            peer,
+            jumps: Vec::new(),
+            cipher: Cipher::default(),
+            conns: 1,
+            local: Vec::new(),
+            remote: Vec::new(),
+            events: Events::default(),
+            verbose: false,
+        }
+    }
 }
 
 /// A tunnel server on the way to another one. It carries that session's
@@ -159,12 +221,21 @@ impl Waits {
 struct Session {
     shared: Arc<Shared>,
     rx: CtrlRx<BufReader<Box<dyn AsyncRead + Unpin + Send>>>,
-    writer: tokio::task::JoinHandle<Result<()>>,
+    writer: Task<Result<()>>,
     /// `-R` targets by listener id.
     remote: HashMap<u32, HostPort>,
     remote_addrs: Vec<String>,
     /// Control messages that arrived during setup, handled first by `run`.
     early: Vec<TunnelMsg>,
+}
+
+/// A task that ends when this is dropped, rather than going on alone.
+struct Task<T>(JoinHandle<T>);
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// An accepted `-L` connection, its target, and the stream permit it holds.
@@ -203,6 +274,7 @@ struct Shared {
     route: [u8; 16],
     cipher: Cipher,
     conns: u32,
+    events: Events,
     verbose: bool,
     /// Out-of-order stream bytes held across every stream.
     budget: Budget,
@@ -233,7 +305,7 @@ impl TunnelClient {
         );
         cfg.cipher.ensure_supported()?;
         let session = Session::establish(&cfg).await?;
-        let local = LocalForwards::bind(&cfg.local, cfg.verbose).await?;
+        let local = LocalForwards::bind(&cfg.local, &cfg.events, cfg.verbose).await?;
         Ok(TunnelClient {
             session,
             local,
@@ -290,7 +362,10 @@ impl TunnelClient {
                 .await;
             let Err(e) = ended else { break };
             let mut wait = waits.after_session(up.elapsed());
-            eprintln!("mjolnir: session ended: {e:#}; reconnecting in {wait:?}");
+            cfg.events.tell(Event::Disconnected {
+                error: format!("{e:#}"),
+                retry_in: wait,
+            });
             session = loop {
                 let attempt = async {
                     tokio::time::sleep(wait).await;
@@ -301,11 +376,14 @@ impl TunnelClient {
                     Some(Ok(session)) => break session,
                     Some(Err(e)) => {
                         wait = waits.take();
-                        eprintln!("mjolnir: reconnecting failed: {e:#}; retrying in {wait:?}");
+                        cfg.events.tell(Event::ReconnectFailed {
+                            error: format!("{e:#}"),
+                            retry_in: wait,
+                        });
                     }
                 }
             };
-            eprintln!("mjolnir: tunnel up again");
+            cfg.events.tell(Event::Reconnected);
         }
         local.acceptors.shutdown().await;
     }
@@ -479,7 +557,7 @@ impl TunnelClient {
 }
 
 impl LocalForwards {
-    async fn bind(specs: &[ForwardSpec], verbose: bool) -> Result<Self> {
+    async fn bind(specs: &[ForwardSpec], events: &Events, verbose: bool) -> Result<Self> {
         let permits = Arc::new(Semaphore::new(MAX_LOCAL_STREAMS));
         let (accepted_tx, accepted) = mpsc::channel(16);
         let mut addrs = Vec::new();
@@ -490,7 +568,10 @@ impl LocalForwards {
                 .with_context(|| format!("listening for -L {spec}"))?;
             let addr = listener.local_addr()?;
             if verbose {
-                eprintln!("mjolnir: forwarding {addr} -> server -> {}", spec.target);
+                events.forward(format_args!(
+                    "forwarding {addr} -> server -> {}",
+                    spec.target
+                ));
             }
             addrs.push(addr);
             acceptors.spawn(accept_local(
@@ -498,6 +579,7 @@ impl LocalForwards {
                 spec.target.clone(),
                 permits.clone(),
                 accepted_tx.clone(),
+                events.clone(),
             ));
         }
         Ok(LocalForwards {
@@ -561,6 +643,7 @@ impl Session {
     /// Serves this session on a task of its own until the hop is dropped.
     fn into_hop(self, addr: &HostPort, target: HostPort) -> Hop {
         let shared = self.shared.clone();
+        let events = shared.events.clone();
         let (alive, mut dropped) = oneshot::channel::<()>();
         let addr = addr.clone();
         tokio::spawn(async move {
@@ -574,7 +657,7 @@ impl Session {
             // the runtime stops this session's tasks in any order.
             let in_use = matches!(dropped.try_recv(), Err(TryRecvError::Empty));
             if let (Err(e), true) = (ended, in_use) {
-                eprintln!("mjolnir: jump host {addr}: {e:#}");
+                events.note(format_args!("jump host {addr}: {e:#}"));
             }
         });
         Hop {
@@ -644,7 +727,8 @@ impl Session {
             match reply {
                 Some(TunnelMsg::Listening { id: got, addr }) if got == id => {
                     if cfg.verbose {
-                        eprintln!("mjolnir: forwarding server {addr} -> {}", spec.target);
+                        cfg.events
+                            .forward(format_args!("forwarding server {addr} -> {}", spec.target));
                     }
                     remote_addrs.push(addr);
                 }
@@ -663,7 +747,7 @@ impl Session {
         }
 
         let (ctrl, ctrl_rx) = mpsc::channel(CTRL_QUEUE);
-        let writer = tokio::spawn(write_control(tx, ctrl_rx));
+        let writer = Task(tokio::spawn(write_control(tx, ctrl_rx)));
         Ok(Session {
             shared: Arc::new(Shared {
                 dialer,
@@ -671,6 +755,7 @@ impl Session {
                 keys,
                 cipher: cfg.cipher,
                 conns: cfg.conns,
+                events: cfg.events.clone(),
                 verbose: cfg.verbose,
                 budget: Budget::new(BUFFER_BUDGET),
                 next_stream: Mutex::new(0),
@@ -696,7 +781,7 @@ impl Session {
             shared,
             mut rx,
             mut writer,
-            remote,
+            mut remote,
             early,
             ..
         } = self;
@@ -710,7 +795,7 @@ impl Session {
         for msg in early {
             let _ = in_tx.try_send(Ok(Some(msg)));
         }
-        let reader = tokio::spawn(async move {
+        let reader = Task(tokio::spawn(async move {
             loop {
                 let msg = rx.recv().await;
                 let last = !matches!(msg, Ok(Some(_)));
@@ -718,7 +803,7 @@ impl Session {
                     return;
                 }
             }
-        });
+        }));
         tokio::pin!(work);
         let result = loop {
             tokio::select! {
@@ -751,7 +836,15 @@ impl Session {
                                 let _ = shell.send(Err(message));
                                 continue;
                             }
-                            print_close(stream, &message);
+                            shared.say_closed(stream, &message);
+                        }
+                        // What the key may do has changed since.
+                        TunnelMsg::ListenFailed { id, message } => {
+                            if remote.remove(&id).is_none() {
+                                break Err(anyhow!("protocol error: unknown listener {id}"));
+                            }
+                            let error = escape(&message).into_owned();
+                            shared.events.tell(Event::ListenerEnded { id, error });
                         }
                         TunnelMsg::Error { message } => {
                             break Err(anyhow!("the server reported an error: {}", escape(&message)));
@@ -759,7 +852,7 @@ impl Session {
                         other => break Err(anyhow!("protocol error: unexpected {other:?}")),
                     }
                 }
-                done = &mut writer => {
+                done = &mut writer.0 => {
                     break Err(match done {
                         Ok(Ok(())) => anyhow!("control writer stopped"),
                         Ok(Err(e)) => e.context("writing the control connection"),
@@ -772,8 +865,7 @@ impl Session {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             }
         };
-        reader.abort();
-        writer.abort();
+        drop((reader, writer));
         tasks.shutdown().await;
         result
     }
@@ -913,10 +1005,10 @@ impl Shared {
             Ok(conns) => Ok((id, self.crypto(id, self.conns), conns)),
             Err(e) => Err(refusal(&mut outcome_rx).await.unwrap_or(e)),
         };
-        // From here on, the session prints what the server says of it.
+        // From here on, the session tells what the server says of it.
         self.take_waiting(id);
         if let (Ok(_), Ok(Err(why))) = (&opened, outcome_rx.try_recv()) {
-            print_close(id, &why);
+            self.say_closed(id, &why);
         }
         opened
     }
@@ -994,7 +1086,8 @@ impl Shared {
     }
 
     async fn fail(&self, stream: u32, what: &str, e: &anyhow::Error) {
-        eprintln!("mjolnir: stream {stream} ({what}) failed: {e:#}");
+        self.events
+            .forward(format_args!("stream {stream} ({what}) failed: {e:#}"));
         let _ = self
             .ctrl
             .send(TunnelMsg::Close {
@@ -1004,21 +1097,26 @@ impl Shared {
             .await;
     }
 
+    fn say_closed(&self, stream: u32, why: &str) {
+        self.events.forward(format_args!(
+            "stream {stream}: the server said: {}",
+            escape(why)
+        ));
+    }
+
     fn report(&self, stream: u32, what: &str, result: Result<Traffic>) {
         match result {
-            Ok(t) if self.verbose => eprintln!(
-                "mjolnir: stream {stream} ({what}) closed, {} sent, {} received",
+            Ok(t) if self.verbose => self.events.forward(format_args!(
+                "stream {stream} ({what}) closed, {} sent, {} received",
                 human(t.sent),
                 human(t.received)
-            ),
+            )),
             Ok(_) => {}
-            Err(e) => eprintln!("mjolnir: stream {stream} ({what}) aborted: {e:#}"),
+            Err(e) => self
+                .events
+                .forward(format_args!("stream {stream} ({what}) aborted: {e:#}")),
         }
     }
-}
-
-fn print_close(stream: u32, why: &str) {
-    eprintln!("mjolnir: stream {stream}: the server said: {}", escape(why));
 }
 
 /// Why the server refused a stream whose connections did not open. The
@@ -1066,6 +1164,7 @@ async fn accept_local(
     target: HostPort,
     permits: Arc<Semaphore>,
     accepted: mpsc::Sender<Accepted>,
+    events: Events,
 ) {
     loop {
         let Ok(permit) = permits.clone().acquire_owned().await else {
@@ -1082,7 +1181,7 @@ async fn accept_local(
                 }
             }
             Err(e) => {
-                eprintln!("mjolnir: accept failed: {e}");
+                events.note(format_args!("accept failed: {e}"));
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
@@ -1104,15 +1203,17 @@ async fn serve_local(
     match shared.open(&target).await {
         Ok((id, crypto, conns)) => {
             if shared.verbose {
-                eprintln!(
-                    "mjolnir: stream {id} ({what}) open, {}",
+                shared.events.forward(format_args!(
+                    "stream {id} ({what}) open, {}",
                     connections(shared.conns)
-                );
+                ));
             }
             let result = pump_tcp(socket, guard, conns, crypto, shared.budget.clone()).await;
             shared.report(id, &what, result);
         }
-        Err(e) => eprintln!("mjolnir: stream ({what}) failed: {e:#}"),
+        Err(e) => shared
+            .events
+            .forward(format_args!("stream ({what}) failed: {e:#}")),
     }
 }
 
@@ -1132,10 +1233,10 @@ async fn serve_incoming(shared: Arc<Shared>, stream: u32, from: String, target: 
     match setup {
         Ok((local, guard, conns)) => {
             if shared.verbose {
-                eprintln!(
-                    "mjolnir: stream {stream} ({what}) open, {}",
+                shared.events.forward(format_args!(
+                    "stream {stream} ({what}) open, {}",
                     connections(shared.conns)
-                );
+                ));
             }
             let result = pump_tcp(
                 local,
@@ -1197,7 +1298,13 @@ mod tests {
             host: "x".into(),
             port: 1,
         };
-        tokio::spawn(accept_local(listener, target, permits, tx));
+        tokio::spawn(accept_local(
+            listener,
+            target,
+            permits,
+            tx,
+            Events::default(),
+        ));
         let _apps: Vec<_> = futures_connect(addr, 3).await;
         let first = timeout(Duration::from_secs(5), rx.recv())
             .await

@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
+use super::pace::Rate;
 use super::server::MAX_HOST_LEN;
 use crate::keys::{AuthorizedKey, KeyOption, PublicKey};
 
@@ -177,6 +178,9 @@ pub struct Permits {
     /// Shells and commands, as the user the server runs as. That user can
     /// connect and listen anywhere the server can, whatever the lists say.
     pub shell: bool,
+    /// The byte rate of each of the key's sessions, instead of
+    /// [`Limits::rate`](super::Limits::rate).
+    pub rate: Option<Rate>,
 }
 
 impl Permits {

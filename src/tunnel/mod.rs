@@ -11,10 +11,80 @@
 //!
 //! Everything here runs on tokio; the CLI starts a runtime for the tunnel
 //! commands only.
+//!
+//! # Inside another program
+//!
+//! Nothing is printed unless asked for: [`Events`] says what happens, to a
+//! closure or to stderr. Dropping a server's or a client's `run` future ends
+//! its sessions, resets the connections they carried, and frees the ports.
+//!
+//! A server whose clients come and go while it runs implements
+//! [`Authorize`], and uses a [`ServerHandle`] to say when something changed:
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use std::sync::{Arc, Mutex};
+//!
+//! use mjolnir::tunnel::{
+//!     Authorize, ClientConfig, Permits, ServerConfig, TunnelClient, TunnelServer,
+//! };
+//! use mjolnir::{PrivateKey, PublicKey};
+//!
+//! #[derive(Default)]
+//! struct Guests(Mutex<HashMap<PublicKey, Permits>>);
+//!
+//! impl Authorize for Guests {
+//!     async fn permits(&self, key: PublicKey) -> anyhow::Result<Option<Permits>> {
+//!         Ok(self.0.lock().unwrap().get(&key).cloned())
+//!     }
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() -> anyhow::Result<()> {
+//! let guests = Arc::new(Guests::default());
+//! let server = TunnelServer::bind(ServerConfig::new(
+//!     "127.0.0.1:0".parse()?,
+//!     PrivateKey::generate(),
+//!     guests.clone(),
+//! ))
+//! .await?;
+//! let (addr, server_key) = (server.local_addr(), server.public_key());
+//! let handle = server.handle();
+//! let serving = tokio::spawn(server.run());
+//!
+//! // Somebody is let in, and may open one address.
+//! let guest = PrivateKey::generate();
+//! guests.0.lock().unwrap().insert(
+//!     guest.public_key(),
+//!     Permits {
+//!         open: vec!["127.0.0.1:25565".parse()?],
+//!         ..Permits::default()
+//!     },
+//! );
+//! let client = TunnelClient::connect(ClientConfig {
+//!     local: vec!["127.0.0.1:0:127.0.0.1:25565".parse()?],
+//!     ..ClientConfig::new(addr.to_string(), guest.clone(), server_key)
+//! })
+//! .await?;
+//! println!("connect to {}", client.local_addrs()[0]);
+//! let session = tokio::spawn(client.run());
+//!
+//! // And out again: the list first, then the sessions that came by it.
+//! guests.0.lock().unwrap().remove(&guest.public_key());
+//! handle.recheck(&guest.public_key());
+//! assert!(session.await?.is_err());
+//!
+//! serving.abort();
+//! # Ok(())
+//! # }
+//! ```
 
+mod authorize;
 mod client;
 mod conn;
 mod cover;
+mod events;
+mod pace;
 mod proto;
 mod pump;
 mod server;
@@ -23,9 +93,12 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
+pub use authorize::{Authorize, Authorizer, Questions};
 pub use client::{Backoff, ClientConfig, Jump, TunnelClient};
+pub use events::{Event, Events, Refusal};
+pub use pace::Rate;
 pub use pump::Traffic;
-pub use server::{ServerConfig, TunnelServer};
+pub use server::{Limits, ServerConfig, ServerHandle, TunnelServer};
 pub use shell::{MAX_COMMAND_LEN, ShellRequest, WindowSize, env_allowed};
 pub use spec::{DEFAULT_BIND, ForwardSpec, HostPort, Pattern, Permits, Policy};
 
