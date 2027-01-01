@@ -46,7 +46,9 @@ pub struct SendConfig {
     pub key: PrivateKey,
     /// The receiver's pinned public key.
     pub peer: PublicKey,
+    /// Parallel data connections, 1 to 256.
     pub connections: usize,
+    /// Bytes, 4 KiB to 64 MiB. [`parse_size`](crate::parse_size) reads `1MiB`.
     pub chunk_size: u32,
     pub cipher: Cipher,
     /// Workers that read and seal chunks; 0 means one per CPU core.

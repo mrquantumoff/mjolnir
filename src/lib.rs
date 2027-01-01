@@ -9,7 +9,7 @@
 //! # As a dependency
 //!
 //! ```toml
-//! mjolnir = { version = "1", default-features = false }
+//! mjolnir = { git = "https://github.com/mrquantumoff/mjolnir", default-features = false }
 //! ```
 //!
 //! The default features are for the `mjolnir` command: `cli`, and

@@ -303,9 +303,9 @@ never names a destination, so it cannot steer the client anywhere.
 
 ## In another program
 
-`mjolnir::tunnel` is the library behind these commands. The documentation
-of its items has examples (`cargo doc --open`). Beyond what the commands
-do, a program can:
+`mjolnir::tunnel` is the library behind these commands. [LIBRARY.md](LIBRARY.md)
+says how to depend on it, and the documentation of its items has examples.
+Beyond what the commands do, a program can:
 
 - decide who may come in, and do what, while the server runs. It implements
   `Authorize`, which the server asks in the handshake before it answers the
@@ -323,6 +323,10 @@ do, a program can:
   the rate waits, so TCP slows the sender down and nothing is lost.
 - receive what the commands log as `Event`s. Without that, the library
   prints nothing.
+- tell failures apart by `Error::kind`, and by the jump host they happened
+  at.
+- carry a tunnel over something else than TCP, among others over QUIC
+  [through NATs](LIBRARY.md#without-a-port-to-reach).
 
 Dropping the future of a running server or client ends its sessions and
 resets the connections they carried.
@@ -334,7 +338,26 @@ connection preamble, the Noise IK handshake and key schedule, and the
 control channel framing. Fixed-layout fields are big-endian; control
 messages are postcard-encoded.
 
+### Versions
+
+Versions from 0.6 on work with each other. What may change is therefore
+limited:
+
+- A control message may get fields at its end. A reader ignores bytes after
+  the fields that it knows. Only `Hello` cannot grow, because of its fixed
+  length.
+- A tag is never used for anything else. A side that gets a tag it does not
+  know ends the session, so a new message is sent only to a peer that is known
+  to take it. The server can say what it takes in new fields of `Welcome`.
+- Everything else, such as frames and key derivation, changes only with the
+  version in the preamble.
+
 ### Connections
+
+Connections are TCP connections, unless a program brings others. Every
+connection needs to deliver its bytes whole and in order, and to end in each
+direction on its own. Over iroh, each is a bidirectional QUIC stream that the
+client opens, in connections with the ALPN `mjolnir/tunnel/2`.
 
 Every connection starts with the preamble `"MJLN" | version u8 = 2 | kind
 u8`, with kind 2 for the tunnel control connection and kind 3 for a stream
@@ -550,8 +573,9 @@ at 1, under the new session's keys.
 ### Limits
 
 These are the limits of `mjolnir tunnel-server`. A program that runs the
-server itself can set others for the sessions, and for the streams and
-stream connections of one session.
+server itself can set others for the sessions, for the streams of one session
+and their connections, for connections per stream (up to 32), and for what
+all streams together may buffer.
 
 | Limit | Value |
 |---|---|
@@ -568,3 +592,8 @@ stream connections of one session.
 | Out-of-order frames buffered | `(K + 1) * 2` MiB per stream, up to 64 MiB; 256 MiB per process over all streams, plus one frame per stream |
 | Connecting to a target | 10 s |
 | Gathering a stream's connections | 15 s |
+
+Over iroh, a QUIC connection on which no client has authenticated has 10
+seconds, 4 streams and a window of 64 KiB. At most 256 of them are kept, and
+one more closes the oldest from where the most come. One without a session is
+closed after 30 seconds.

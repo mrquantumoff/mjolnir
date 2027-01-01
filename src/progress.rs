@@ -140,6 +140,9 @@ impl Progress {
             .collect()
     }
 
+    /// Ends the transfer soon, with the error [`Cancelled::Local`]. A receiver
+    /// keeps what has arrived, and the next transfer of the same files goes on
+    /// from there.
     pub fn cancel(&self) {
         self.cancel.store(true, Relaxed);
     }

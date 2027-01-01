@@ -153,6 +153,8 @@ is where the disk becomes the limit. Without a disk, transfers reach about
 ## More
 
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire format
+- [docs/LIBRARY.md](docs/LIBRARY.md): mjolnir in another Rust program, also
+  where no port can be reached
 - [docs/WEB.md](docs/WEB.md): `mjolnir serve`, a local web UI
 - [docs/prior-art.md](docs/prior-art.md): how mjolnir compares with other tools
 

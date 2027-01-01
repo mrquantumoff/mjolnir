@@ -487,6 +487,15 @@ mod tests {
         );
     }
 
+    /// What lets a later version say more to this one.
+    #[test]
+    fn fields_added_at_the_end_are_ignored() {
+        let mut bytes = postcard::to_allocvec(&TunnelMsg::Welcome { max_conns: 7 }).unwrap();
+        bytes.extend([1, 2, 3]);
+        let read: TunnelMsg = postcard::from_bytes(&bytes).unwrap();
+        assert!(matches!(read, TunnelMsg::Welcome { max_conns: 7 }));
+    }
+
     #[test]
     fn frame_header_bounds() {
         let data = FrameHeader {
