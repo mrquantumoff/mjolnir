@@ -76,6 +76,8 @@ mod conn;
 mod cover;
 mod error;
 mod events;
+#[cfg(feature = "iroh")]
+pub mod iroh;
 mod pace;
 mod proto;
 mod pump;

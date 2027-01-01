@@ -1,6 +1,10 @@
 # cargo-deny configuration; CI runs `cargo deny check` from
 # .github/workflows/audit.yml.
 
+[graph]
+# Programs that use the library may turn it on; the binary does not hold it.
+features = ["iroh"]
+
 [advisories]
 # Vulnerability advisories always fail the check, and so do unsound ones
 # anywhere in the tree. An unmaintained advisory fails it only for a direct
@@ -19,6 +23,10 @@ allow = [
     "ISC",
     "MIT",
     "Unicode-3.0",
+    # These only come with the `iroh` feature.
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+    "Zlib",
 ]
 
 [bans]

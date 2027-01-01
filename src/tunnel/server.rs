@@ -264,6 +264,26 @@ impl ServerHandle {
         self.feed(conn, from, Some(Box::new(admitted))).await
     }
 
+    /// Completes once the server takes no more connections.
+    #[cfg(feature = "iroh")]
+    pub(super) fn gone(&self) -> impl Future<Output = ()> + Send + use<> {
+        let stop = self.0.upgrade().map(|shared| shared.stop.subscribe());
+        async move {
+            if let Some(mut stop) = stop {
+                let _ = stop.wait_for(|&stop| stop != Stop::No).await;
+            }
+        }
+    }
+
+    /// Connections that all sessions of one key together may have.
+    #[cfg(feature = "iroh")]
+    pub(super) fn most_connections(&self) -> u64 {
+        let limits = self.0.upgrade().map(|shared| shared.limits);
+        let limits = limits.unwrap_or_default();
+        let each = limits.stream_conns.saturating_add(1);
+        limits.sessions_per_key.saturating_mul(each) as u64
+    }
+
     async fn feed(
         &self,
         conn: Conn,
@@ -360,7 +380,7 @@ impl Shared {
 /// else's handshakes out, and a burst from one client is never refused
 /// while the pool has room.
 #[derive(Default)]
-struct Pending {
+pub(super) struct Pending {
     by_age: BTreeMap<u64, (Source, Arc<Notify>)>,
     per_source: HashMap<Source, usize>,
     next: u64,
@@ -377,7 +397,7 @@ struct PendingSlot {
 impl Pending {
     /// Takes a place for a connection from `source`, evicting one first when
     /// the pool is full.
-    fn admit(&mut self, source: Source) -> (u64, Arc<Notify>) {
+    pub(super) fn admit(&mut self, source: Source) -> (u64, Arc<Notify>) {
         *self.per_source.entry(source.clone()).or_insert(0) += 1;
         if self.by_age.len() >= MAX_PENDING {
             self.evict();
@@ -405,7 +425,7 @@ impl Pending {
     }
 
     /// Frees a place; a no-op for one the pool already evicted.
-    fn release(&mut self, id: u64) {
+    pub(super) fn release(&mut self, id: u64) {
         if let Some((source, _)) = self.by_age.remove(&id) {
             self.forget(&source);
         }

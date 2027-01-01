@@ -15,6 +15,11 @@ cli = ["dep:clap", "dep:serde_json", "dep:windows-service"]
 # Packagers turn it off so the package manager owns the binary.
 self-update = ["cli", "dep:p256", "dep:ml-dsa"]
 
+# `mjolnir::tunnel::iroh`: tunnels over QUIC, with hole punching and relays.
+iroh = ["dep:iroh"]
+# For tests/iroh.rs alone: a relay server in the test's own process.
+_iroh-test-relay = ["iroh", "iroh/test-utils"]
+
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 anyhow = "1.0.104"
@@ -33,6 +38,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
 serde_json = { version = "1.0.157", optional = true }
 sha2 = "0.10"
+iroh = { version = "1.7", default-features = false, features = ["fast-apple-datapath", "portmapper", "tls-ring-ml-kem"], optional = true }
 # Just the Noise state machine. src/crypto/noise.rs supplies the primitives.
 snow = { version = "0.10.3", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }
@@ -75,6 +81,10 @@ opt-level = 3
 name = "mjolnir"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "iroh"
+required-features = ["_iroh-test-relay"]
 
 # They run the binary, or the web UI.
 [[test]]

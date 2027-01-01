@@ -83,6 +83,7 @@ if ! deny_ok; then
 fi
 
 if ! cargo test --locked ||
+    ! cargo test --locked --features _iroh-test-relay --test iroh ||
     ! cargo check --locked --no-default-features --features cli --all-targets ||
     ! cargo check --locked --no-default-features --all-targets; then
     echo "audit-fix: the updated dependencies fail the build or tests" >&2

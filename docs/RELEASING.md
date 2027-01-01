@@ -96,7 +96,8 @@ from an `audit-fix/v<version>` branch. The script runs `cargo update`, raises
 the requirement of each flagged direct dependency to its latest compatible
 version, and, if an advisory remains, moves those still flagged to their
 latest incompatible version. It commits only after `cargo deny`, the tests,
-and the builds without `self-update` and without `cli` pass: one commit lists the advisories,
+the tests of the `iroh` feature, and the builds without `self-update`
+and without `cli` pass: one commit lists the advisories,
 and a second bumps the patch version, or the minor version after an
 incompatible upgrade, in `Cargo.toml`, `Cargo.lock`, this file, and
 [`prior-art.md`](prior-art.md). When no update clears the advisories, the
