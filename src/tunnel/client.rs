@@ -438,7 +438,7 @@ impl TunnelClient {
     /// is read. Dropping the future hangs up on the program.
     pub async fn shell(
         self,
-        request: ShellRequest,
+        mut request: ShellRequest,
         input: impl AsyncRead + Unpin + Send + 'static,
         output: impl AsyncWrite + Unpin + Send + 'static,
         errors: impl AsyncWrite + Unpin + Send + 'static,
@@ -453,6 +453,10 @@ impl TunnelClient {
             let why = anyhow!("the command is over {MAX_COMMAND_LEN} bytes");
             return Err(Error::new(ErrorKind::Config, why));
         }
+        // What the server is told and what is done here have to be the same.
+        request.obscure = request
+            .obscure
+            .map(|every| Duration::from_millis(every.as_millis().clamp(1, 1000) as u64));
         let shared = self.session.shared.clone();
         // Whether the server has said anything about this shell.
         let answered = AtomicBool::new(false);
@@ -524,7 +528,7 @@ impl TunnelClient {
                 let status = outcome
                     .await
                     .map_err(|_| anyhow!("the session has ended"))?
-                    .map_err(|why| anyhow!("the server said: {}", escape(&why)))?;
+                    .map_err(SaidByServer)?;
                 exited.send_replace(true);
                 Ok(status)
             };
@@ -858,8 +862,6 @@ impl Session {
         // Why `work` failed, and until when to wait for a better reason: the
         // streams of a session that ended break too, and maybe first.
         let mut failed: Option<(Error, tokio::time::Instant)> = None;
-        // When the server last gave a stream's own reason.
-        let mut closed: Option<Instant> = None;
         let result = loop {
             let given_up = async {
                 match &failed {
@@ -870,8 +872,7 @@ impl Session {
             tokio::select! {
                 done = &mut work, if failed.is_none() => match done {
                     Err(e)
-                        if e.kind() == ErrorKind::Stream
-                            && closed.is_none_or(|at| at.elapsed() > ENDED_WAIT) =>
+                        if e.kind() == ErrorKind::Stream && e.find::<SaidByServer>().is_none() =>
                     {
                         failed = Some((e, tokio::time::Instant::now() + ENDED_WAIT));
                     }
@@ -908,10 +909,10 @@ impl Session {
                             if let Some(shell) = shared.take_waiting(stream) {
                                 match shell.send(Err(message)) {
                                     // `work` has the reason, and fails with it.
-                                    Ok(()) => closed = Some(Instant::now()),
+                                    Ok(()) => {}
                                     // It failed before the reason came.
                                     Err(Err(why)) if failed.is_some() => {
-                                        let why = anyhow!("the server said: {}", escape(&why));
+                                        let why = SaidByServer(why).into();
                                         break Err(Error::new(ErrorKind::Stream, why));
                                     }
                                     Err(_) => {}
@@ -919,10 +920,6 @@ impl Session {
                                 continue;
                             }
                             shared.say_closed(stream, &message);
-                            if let Some((e, _)) = failed.take() {
-                                break Err(e);
-                            }
-                            closed = Some(Instant::now());
                         }
                         // What the key may do has changed since.
                         TunnelMsg::ListenFailed { id, message } => {
@@ -930,6 +927,7 @@ impl Session {
                                 break confused(anyhow!("protocol error: unknown listener {id}"));
                             }
                             let error = escape(&message).into_owned();
+                            let id = id as usize;
                             shared.events.tell(Event::ListenerEnded { id, error });
                         }
                         TunnelMsg::Error { message } => {
@@ -1150,7 +1148,7 @@ impl Shared {
                     command,
                     env,
                     tty,
-                    obscure: obscure.map(|every| every.as_millis().clamp(1, 1000) as u16),
+                    obscure: obscure.map(|every| every.as_millis() as u16),
                 }
             })
             .await?;
@@ -1217,11 +1215,23 @@ impl Shared {
     }
 }
 
+/// The server's own reason why a stream failed.
+#[derive(Debug)]
+struct SaidByServer(String);
+
+impl std::fmt::Display for SaidByServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server said: {}", escape(&self.0))
+    }
+}
+
+impl std::error::Error for SaidByServer {}
+
 /// Why the server refused a stream whose connections did not open. The
 /// reason comes on the control connection, so perhaps after they closed.
 async fn refusal(outcome: &mut oneshot::Receiver<Outcome>) -> Option<anyhow::Error> {
     match timeout(REASON_WAIT, outcome).await {
-        Ok(Ok(Err(why))) => Some(anyhow!("the server said: {}", escape(&why))),
+        Ok(Ok(Err(why))) => Some(SaidByServer(why).into()),
         _ => None,
     }
 }

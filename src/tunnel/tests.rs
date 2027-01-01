@@ -502,6 +502,44 @@ async fn streams_that_outlive_their_session_end_with_its_key_and_the_server() {
     }
 }
 
+/// A connection that came before its stream's `Open` ends with the session,
+/// and does not keep its place from the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_without_a_stream_end_with_their_session() {
+    for clean in [false, true] {
+        let client = PrivateKey::generate();
+        let entries = [AuthorizedKey {
+            key: client.public_key(),
+            options: vec![],
+        }];
+        let policy = Policy::new(&entries, Permits::default()).unwrap();
+        let mut config = ServerConfig::new(PrivateKey::generate(), policy);
+        config.limits.sessions_per_key = 1;
+        let server = TunnelServer::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
+        let srv = Srv {
+            addr: server.local_addr().unwrap(),
+            pubkey: server.public_key(),
+            client: client.clone(),
+        };
+        let handle = server.handle();
+        tokio::spawn(server.run());
+        let (tx, rx, keys) = raw_session(&srv).await;
+        let early = raw_stream_conn(srv.addr, &keys, 999, 0).await;
+        sleep(Duration::from_millis(200)).await;
+        let t0 = Instant::now();
+        if !clean {
+            handle.end(&client.public_key());
+        }
+        drop((tx, rx));
+        let closed = timeout(LIMIT, until_closed(early, t0)).await.unwrap();
+        assert!(closed < Duration::from_secs(3), "{closed:?}");
+        sleep(Duration::from_millis(200)).await;
+        TunnelClient::connect(cfg(&srv, 1, &[])).await.unwrap();
+    }
+}
+
 /// A client that sends requests but never reads the replies: the server
 /// must stop reading it and, after a while, drop it, rather than queue
 /// replies without bound.

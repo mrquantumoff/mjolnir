@@ -542,10 +542,12 @@ struct Held {
 }
 
 /// What one connection has delivered: the last `seq` seen on it, which
-/// later frames must exceed, and whether it is still open.
+/// later frames must exceed, the one that waits for room, and whether it is
+/// still open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stripe {
     last: Option<u64>,
+    waiting: Option<u64>,
     open: bool,
 }
 
@@ -553,9 +555,39 @@ impl ReorderState {
     /// Whether the frame the writer needs next can still arrive: only on
     /// an open connection that has not gone past it.
     fn next_can_arrive(&self) -> bool {
-        self.conns
-            .iter()
-            .any(|c| c.open && c.last.is_none_or(|last| last < self.next))
+        self.conns.iter().any(|c| {
+            c.open
+                && match c.waiting {
+                    Some(seq) => seq == self.next,
+                    None => c.last.is_none_or(|last| last < self.next),
+                }
+        })
+    }
+
+    /// Whether a frame may still come, which another connection's may have
+    /// changed while this one waited for room.
+    fn check(&self, seq: u64, frame: &Frame) -> Result<()> {
+        ensure!(
+            seq >= self.next && !self.pending.contains_key(&seq),
+            "stream frame {seq} arrived twice"
+        );
+        if *frame == Frame::Fin {
+            let waiting = self.conns.iter().filter_map(|c| c.waiting);
+            ensure!(
+                self.pending
+                    .keys()
+                    .copied()
+                    .chain(waiting)
+                    .all(|other| other <= seq),
+                "stream frames came after the end"
+            );
+        } else {
+            ensure!(
+                self.fin.is_none_or(|fin| seq < fin),
+                "stream frame {seq} came after the end"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -569,6 +601,7 @@ impl Reorder {
                 conns: vec![
                     Stripe {
                         last: None,
+                        waiting: None,
                         open: true
                     };
                     conns
@@ -583,10 +616,9 @@ impl Reorder {
 
     /// Adds a frame from connection `conn`, waiting while the buffer or the
     /// process budget is full unless this is the frame the writer needs
-    /// next. The connection's watermark moves only once the frame is
-    /// stored, so while a frame waits for room it still counts as able to
-    /// deliver the seq the writer needs, and a healthy stream is never
-    /// mistaken for a gap.
+    /// next. A frame that waits tells what its connection can still deliver:
+    /// that frame and then later ones. So a healthy stream is never mistaken
+    /// for a gap, and a gap never waits for room that cannot come.
     pub(crate) async fn push(&self, conn: usize, seq: u64, frame: Frame) -> Result<()> {
         let cost = frame.cost();
         let units = frame.units();
@@ -596,22 +628,14 @@ impl Reorder {
                 s.conns[conn].last.is_none_or(|last| seq > last),
                 "stream frame {seq} is out of order on connection {conn}"
             );
-            ensure!(
-                seq >= s.next && !s.pending.contains_key(&seq),
-                "stream frame {seq} arrived twice"
-            );
-            ensure!(
-                s.fin.is_none_or(|fin| seq < fin),
-                "stream frame {seq} came after the end"
-            );
+            s.check(seq, &frame)?;
             if frame == Frame::Fin {
-                ensure!(
-                    s.pending.keys().next_back().is_none_or(|&last| last < seq),
-                    "stream frames came after the end"
-                );
+                ensure!(s.fin.is_none(), "the stream ended twice");
                 s.fin = Some(seq);
             }
+            s.conns[conn].waiting = Some(seq);
         }
+        self.changed.notify_waiters();
         let mut frame = Some(frame);
         loop {
             let changed = self.changed.notified();
@@ -619,6 +643,7 @@ impl Reorder {
             changed.as_mut().enable();
             let fits = {
                 let mut s = self.state.lock().unwrap();
+                s.check(seq, frame.as_ref().unwrap())?;
                 if seq == s.next {
                     self.store(&mut s, conn, seq, frame.take().unwrap(), cost, None);
                     return Ok(());
@@ -630,6 +655,7 @@ impl Reorder {
                     permit = self.budget.shared.clone().acquire_many_owned(units) => {
                         let permit = permit.expect("the budget is never closed");
                         let mut s = self.state.lock().unwrap();
+                        s.check(seq, frame.as_ref().unwrap())?;
                         // Room may have gone while waiting; the next frame
                         // is still always taken.
                         if seq == s.next || s.held + cost <= self.limit {
@@ -656,6 +682,7 @@ impl Reorder {
     ) {
         s.held += cost;
         s.conns[conn].last = Some(seq);
+        s.conns[conn].waiting = None;
         s.pending.insert(
             seq,
             Held {
@@ -737,6 +764,50 @@ mod tests {
         let r = reorder(2, 1 << 20);
         r.push(0, 5, data(5)).await.unwrap();
         assert!(r.push(1, 4, Frame::Fin).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_skipped_frame_aborts_the_stream_even_without_any_room() {
+        let r = Reorder::new(1, 1 << 20, Budget::new(0));
+        let (pushed, popped) = tokio::join!(
+            timeout(Duration::from_millis(100), r.push(0, 1, data(1))),
+            timeout(Duration::from_secs(5), r.pop()),
+        );
+        assert!(pushed.is_err(), "there is no room");
+        assert!(
+            popped
+                .expect("it waits for a frame that cannot come")
+                .is_err()
+        );
+    }
+
+    /// Frames that were fine when they came, and no longer once there is room.
+    #[tokio::test]
+    async fn frames_that_waited_for_room_are_checked_again() {
+        let full = || async {
+            let r = reorder(3, 2 * BUDGET_UNIT);
+            r.push(0, 1, data(1)).await.unwrap();
+            r.push(0, 2, data(2)).await.unwrap();
+            r
+        };
+        let drain = async |r: &Reorder| {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            r.push(2, 0, data(0)).await.unwrap();
+            for _ in 0..3 {
+                r.pop().await.unwrap();
+            }
+        };
+        let r = full().await;
+        let (one, two, ()) = tokio::join!(r.push(0, 3, data(3)), r.push(1, 3, data(3)), drain(&r));
+        assert!(one.is_ok() != two.is_ok(), "a duplicate got through");
+
+        let r = full().await;
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            r.push(1, 3, Frame::Fin).await
+        };
+        let (data, end, ()) = tokio::join!(r.push(0, 5, data(5)), late, drain(&r));
+        assert!(data.is_err() || end.is_err(), "data came after the end");
     }
 
     #[tokio::test]

@@ -854,6 +854,7 @@ async fn control(shared: &Arc<Shared>, conn: Conn, from: &Origin, entrant: Entra
     let over = session.watch_over(&shared.asker, &live.live, asked);
     let result = session.run(tx, rx, ctrl_rx, stop, over).await;
     shared.sessions.lock().unwrap().remove(&route);
+    session.expect_no_more();
     events.tell(Event::SessionEnded {
         from: from.clone(),
         key: peer,
@@ -902,6 +903,8 @@ struct Slots {
     map: HashMap<u32, Slot>,
     /// The highest client stream id opened so far; client ids only grow.
     highest_client: u32,
+    /// The client opens no more streams, so nothing may wait for one.
+    closed: bool,
 }
 
 struct Slot {
@@ -987,6 +990,7 @@ impl Session {
                             // client sent before closing is thrown away.
                             Some(Ok(None)) => {
                                 self.closing.send_replace(true);
+                                self.expect_no_more();
                                 while tasks.join_next().await.is_some() {}
                                 break Ok(());
                             }
@@ -1440,6 +1444,13 @@ impl Session {
         )
     }
 
+    /// Closes the connections that came before their stream's `Open`, which
+    /// would otherwise hold the session's place until they give up.
+    fn expect_no_more(&self) {
+        self.slots.lock().unwrap().closed = true;
+        self.registered.notify_waiters();
+    }
+
     /// Adds a connection to its stream's slot; the last one completes the
     /// slot. A connection may beat its stream's `Open` here, so an unknown
     /// client stream id above the highest seen waits for it, within the
@@ -1475,7 +1486,7 @@ impl Session {
                     return Ok(());
                 }
                 ensure!(
-                    stream & SERVER_STREAM == 0 && stream > slots.highest_client,
+                    !slots.closed && stream & SERVER_STREAM == 0 && stream > slots.highest_client,
                     "stream {stream} is closed or unknown"
                 );
             }

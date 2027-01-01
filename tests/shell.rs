@@ -254,6 +254,21 @@ async fn a_terminal_echoes_interrupts_and_ends_on_ctrl_d() {
 }
 
 /// A program may let go of its terminal before it is done.
+/// However often a program wants the cover traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_obscuring_interval_works() {
+    let key = PrivateKey::generate();
+    let server = shell_server(&key).await;
+    for every in [Duration::ZERO, Duration::MAX] {
+        let mut request = request("read line; echo got $line", true);
+        request.obscure = Some(every);
+        let mut run = start(cfg(&server, &key, 1), request).await;
+        run.type_in("it\n").await;
+        run.read_until("got it").await;
+        assert_eq!(run.finish().await.2, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_the_terminal_does_not_hang_up() {
     let key = PrivateKey::generate();

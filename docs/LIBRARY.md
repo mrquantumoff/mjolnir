@@ -139,7 +139,7 @@ protocol follows for this are in [TUNNEL.md](TUNNEL.md#versions).
 - `TunnelClient` and `TunnelServer` return `tunnel::Error`. `?` turns it into an
   `anyhow::Error` as before.
 - A `match` on `Cipher`, `KeyOption`, `Phase` or `Cancelled` needs a `_` arm.
-- Configs, `Permits`, `Limits`, `Questions`, `Backoff` and `ShellRequest` cannot be
+- Configs, reports, `Preserve`, `ApplyPolicy`, `Permits`, `Limits`, `Questions`, `Backoff` and `ShellRequest` cannot be
   written as struct literals. Start from `new` or `default` and set fields.
 - `mjolnir::progress`, `mjolnir::send` and `mjolnir::fsops` are no longer
   modules. `mjolnir::keys`, `recv`, `filemap`, `crypto` and `manifest` are not

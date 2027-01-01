@@ -55,7 +55,7 @@ pub struct ShellRequest {
     pub tty: Option<WindowSize>,
     /// On a terminal, hide when the user types: while they do, a frame goes
     /// each way every so often, a few milliseconds to a second, with or
-    /// without a key in it.
+    /// without a key in it. Anything else is brought into that range.
     pub obscure: Option<Duration>,
 }
 

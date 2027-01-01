@@ -63,7 +63,7 @@ pub enum Event {
     /// Client: the server stopped listening for the `-R` forward `id`,
     /// counted from 0 in the order given. The rest of the session goes on.
     #[non_exhaustive]
-    ListenerEnded { id: u32, error: String },
+    ListenerEnded { id: usize, error: String },
 
     /// A line about one stream or listener.
     Forward(String),
