@@ -237,7 +237,9 @@ builds the same manifest, so it reports the collision before it connects.
 chunks.
 
 `cipher` is `Aes256Gcm` (default; AES-NI and CLMUL are detected at run
-time on x86-64, and ARMv8 AES and PMULL on aarch64 Linux and macOS.
+time on x86-64, and ARMv8 AES and PMULL on aarch64 Linux and macOS. Those on aarch64
+need the flags in `.cargo/config.toml`; a build without them, as
+[a dependency](LIBRARY.md#on-64-bit-arm) may be, defaults to the other cipher.
 Windows ARM64 builds always use ARMv8 AES and PMULL, since the cipher
 crates cannot detect them there, so a receiver whose CPU lacks them
 rejects the Offer with an error naming `--cipher chacha20poly1305`)

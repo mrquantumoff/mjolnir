@@ -81,10 +81,11 @@ pub enum Cipher {
 }
 
 /// AES-256-GCM, unless this CPU cannot run it (see
-/// [`Cipher::ensure_supported`]).
+/// [`Cipher::ensure_supported`]), or this is a build for 64-bit ARM without
+/// the compiler flags that let AES-256-GCM use the CPU's instructions for it.
 impl Default for Cipher {
     fn default() -> Self {
-        if aes_instructions_present() {
+        if AES_INSTRUCTIONS_USED && aes_instructions_present() {
             Cipher::Aes256Gcm
         } else {
             Cipher::ChaCha20Poly1305
@@ -105,6 +106,16 @@ impl Cipher {
         Ok(())
     }
 }
+
+/// Whether the AES crates are built to use the CPU's instructions. On 64-bit
+/// ARM that takes the flags in `.cargo/config.toml`, which Cargo does not
+/// read for a dependency.
+const AES_INSTRUCTIONS_USED: bool = cfg!(not(target_arch = "aarch64"))
+    || cfg!(all(
+        aes_armv8,
+        polyval_armv8,
+        any(not(windows), target_feature = "aes")
+    ));
 
 #[cfg(all(windows, target_arch = "aarch64", target_feature = "aes"))]
 fn aes_instructions_present() -> bool {
