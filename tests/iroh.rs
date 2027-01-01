@@ -50,15 +50,37 @@ struct Server {
 }
 
 /// Loopback only, and no relay.
-async fn direct(key: Option<SecretKey>, port: u16) -> Endpoint {
-    let mut builder = endpoint([], Paths::Direct)
-        .clear_ip_transports()
-        .bind_addr(SocketAddr::from(([127, 0, 0, 1], port)))
-        .unwrap();
-    if let Some(key) = key {
-        builder = builder.secret_key(key);
+async fn direct() -> Endpoint {
+    bound(None, SocketAddr::from(([127, 0, 0, 1], 0))).await
+}
+
+async fn bound(key: Option<SecretKey>, addr: SocketAddr) -> Endpoint {
+    let started = Instant::now();
+    loop {
+        let mut builder = endpoint([], Paths::Direct)
+            .clear_ip_transports()
+            .bind_addr(addr)
+            .unwrap();
+        if let Some(key) = &key {
+            builder = builder.secret_key(key.clone());
+        }
+        match builder.bind().await {
+            Ok(endpoint) => return endpoint,
+            // An endpoint that was closed lets go of its port a little later.
+            Err(e) => assert!(started.elapsed() < Duration::from_secs(5), "{e:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    builder.bind().await.unwrap()
+}
+
+/// An address that other tests do not use. macOS has only 127.0.0.1.
+fn own_addr(net: u8, host: u8) -> SocketAddr {
+    let ip = if cfg!(target_os = "macos") {
+        [127, 0, 0, 1]
+    } else {
+        [127, 0, net, host]
+    };
+    (ip, 0).into()
 }
 
 async fn relayed(relay: &RelayMap) -> Endpoint {
@@ -184,7 +206,7 @@ async fn carries(here: Endpoint, there: Endpoint, conns: u32) -> (IrohDialer, Se
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn directly() {
     for conns in [1, 4] {
-        let (here, there) = (direct(None, 0).await, direct(None, 0).await);
+        let (here, there) = (direct().await, direct().await);
         let (dialer, server) = carries(here.clone(), there, conns).await;
         let connection = dialer.connection().expect("it is kept");
         assert!(connection.paths().iter().all(|path| path.is_ip()));
@@ -256,7 +278,7 @@ async fn a_relay_that_was_not_given_is_not_used() {
     let connecting = TunnelClient::connect(config(&key, &server, &dialer));
     let error = timeout(LIMIT, connecting).await.unwrap().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Unreachable);
-    assert!(format!("{error:#}").contains("relay that was not given"));
+    assert!(format!("{error:#}").contains("at a relay that was given"));
     here.close().await;
     there.close().await;
 }
@@ -272,12 +294,12 @@ async fn a_client_reconnects() {
     );
     let echo = echo().await;
     let first = serve(
-        direct(Some(address.clone()), 0).await,
+        bound(Some(address.clone()), own_addr(2, 1)).await,
         server_key.clone(),
         &key,
     );
     let at = first.endpoint.bound_sockets()[0];
-    let here = direct(None, 0).await;
+    let here = direct().await;
     let dialer = IrohDialer::new(here.clone(), first.endpoint.addr());
     let (tell, mut told) = mpsc::unbounded_channel();
     let mut cfg = config(&key, &first, &dialer);
@@ -307,11 +329,7 @@ async fn a_client_reconnects() {
     while !matches!(next(&mut told).await, Event::Disconnected { .. }) {}
     assert!(stopping.elapsed() < Duration::from_secs(5));
 
-    let second = serve(
-        direct(Some(address), at.port()).await,
-        server_key.clone(),
-        &key,
-    );
+    let second = serve(bound(Some(address), at).await, server_key.clone(), &key);
     while !matches!(next(&mut told).await, Event::Reconnected { .. }) {}
     assert_eq!(round_trip(port, b"three").await.unwrap(), b"three");
     running.abort();
@@ -326,8 +344,8 @@ async fn streams_that_stand_still_do_not_stop_others() {
     let (key, echo) = (PrivateKey::generate(), echo().await);
     let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let never_reads = sink.local_addr().unwrap();
-    let server = serve(direct(None, 0).await, PrivateKey::generate(), &key);
-    let here = direct(None, 0).await;
+    let server = serve(direct().await, PrivateKey::generate(), &key);
+    let here = direct().await;
     let dialer = IrohDialer::new(here.clone(), server.endpoint.addr());
     let mut cfg = config(&key, &server, &dialer);
     cfg.local = vec![
@@ -356,8 +374,8 @@ async fn streams_that_stand_still_do_not_stop_others() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_does_not_authenticate_gets_little_and_not_for_long() {
     let key = PrivateKey::generate();
-    let mut server = serve(direct(None, 0).await, PrivateKey::generate(), &key);
-    let here = direct(None, 0).await;
+    let mut server = serve(direct().await, PrivateKey::generate(), &key);
+    let here = direct().await;
     let connect = || here.connect(server.endpoint.addr(), ALPN);
 
     let quiet = connect().await.unwrap();
@@ -383,7 +401,7 @@ async fn who_does_not_authenticate_gets_little_and_not_for_long() {
     }
     let evicted = timeout(Duration::from_secs(5), first.closed()).await;
     assert!(evicted.is_ok(), "the oldest keeps its place");
-    let dialer = IrohDialer::new(direct(None, 0).await, server.endpoint.addr());
+    let dialer = IrohDialer::new(direct().await, server.endpoint.addr());
     let connecting = TunnelClient::connect(config(&key, &server, &dialer));
     let client = timeout(LIMIT, connecting).await.unwrap().unwrap();
 
@@ -399,8 +417,8 @@ async fn who_does_not_authenticate_gets_little_and_not_for_long() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strangers_do_not_push_out_the_streams_of_a_client() {
     let (key, echo) = (PrivateKey::generate(), echo().await);
-    let server = serve(direct(None, 0).await, PrivateKey::generate(), &key);
-    let dialer = IrohDialer::new(direct(None, 0).await, server.endpoint.addr());
+    let server = serve(direct().await, PrivateKey::generate(), &key);
+    let dialer = IrohDialer::new(direct().await, server.endpoint.addr());
     let mut cfg = config(&key, &server, &dialer);
     cfg.local = vec![format!("127.0.0.1:0:{echo}").parse().unwrap()];
     let client = TunnelClient::connect(cfg).await.unwrap();
@@ -408,9 +426,10 @@ async fn strangers_do_not_push_out_the_streams_of_a_client() {
     let _running = tokio::spawn(client.run());
     assert_eq!(round_trip(port, b"one").await.unwrap(), b"one");
 
+    // As many as there is room for, and none has more than the others.
     let mut strangers = Vec::new();
-    for _ in 0..256 {
-        strangers.push(direct(None, 0).await);
+    for i in 1..=64 {
+        strangers.push(bound(None, own_addr(1, i)).await);
     }
     let (mut w, mut r) = dialer.connection().unwrap().open_bi().await.unwrap();
     w.write_all(b"M").await.unwrap();
@@ -422,9 +441,16 @@ async fn strangers_do_not_push_out_the_streams_of_a_client() {
             .connect(server.endpoint.addr(), ALPN)
             .await
             .unwrap();
-        let (mut w, r) = stranger.open_bi().await.unwrap();
-        w.write_all(b"M").await.unwrap();
-        flood.push((stranger, w, r));
+        for _ in 0..4 {
+            let (mut w, r) = stranger.open_bi().await.unwrap();
+            w.write_all(b"M").await.unwrap();
+            flood.push((stranger.clone(), w, r));
+        }
+    }
+    let burst = (0..60).map(|i| tokio::spawn(async move { round_trip(port, &[i; 9]).await }));
+    for (i, one) in burst.collect::<Vec<_>>().into_iter().enumerate() {
+        let got = timeout(LIMIT, one).await.expect("it hangs").unwrap();
+        assert_eq!(got.expect("one of many was cut off"), [i as u8; 9]);
     }
     let end = timeout(Duration::from_secs(1), r.read(&mut [0; 1])).await;
     assert!(
@@ -442,7 +468,7 @@ async fn nobody_there_is_an_error_in_time() {
         SecretKey::generate().public(),
         [TransportAddr::Ip("127.0.0.1:9".parse().unwrap())],
     );
-    let here = direct(None, 0).await;
+    let here = direct().await;
     let mut cfg = ClientConfig::new("", key.clone(), key.public_key());
     cfg.dialer = Dialer::new(IrohDialer::new(here, nobody));
     let asked = Instant::now();

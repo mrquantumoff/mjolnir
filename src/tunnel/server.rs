@@ -182,7 +182,10 @@ struct Shared {
     next_live: AtomicU64,
     /// Live sessions by route, for stream connections to find theirs.
     sessions: Mutex<HashMap<[u8; 16], Arc<Session>>>,
-    pending: Mutex<Pending>,
+    pending: Arc<Mutex<Pending>>,
+    /// For [`Source::Known`], so that strangers do not compete with them.
+    #[cfg(feature = "iroh")]
+    pending_known: Arc<Mutex<Pending>>,
     /// Out-of-order stream bytes held across every session.
     budget: Budget,
     /// Places for sessions, held until a session and its streams are gone.
@@ -399,7 +402,7 @@ pub(super) struct Pending {
 
 /// A connection's place in [`Pending`]; dropping it frees the place.
 struct PendingSlot {
-    shared: Arc<Shared>,
+    pool: Arc<Mutex<Pending>>,
     id: u64,
     /// Signalled when the pool evicts this connection.
     evicted: Arc<Notify>,
@@ -451,12 +454,6 @@ impl Pending {
         }
     }
 
-    /// Whether so many are waiting that somebody may be after the places.
-    #[cfg(feature = "iroh")]
-    pub(super) fn crowded(&self) -> bool {
-        self.by_age.len() > MAX_PENDING / 2
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.by_age.len()
@@ -465,7 +462,7 @@ impl Pending {
 
 impl Drop for PendingSlot {
     fn drop(&mut self) {
-        self.shared.pending.lock().unwrap().release(self.id);
+        self.pool.lock().unwrap().release(self.id);
     }
 }
 
@@ -501,7 +498,9 @@ impl TunnelServer {
                 verbose: cfg.verbose,
                 next_live: AtomicU64::new(0),
                 sessions: Mutex::new(HashMap::new()),
-                pending: Mutex::new(Pending::default()),
+                pending: Arc::default(),
+                #[cfg(feature = "iroh")]
+                pending_known: Arc::default(),
                 budget: Budget::new(cfg.limits.reorder_bytes),
                 session_places: Arc::new(Semaphore::new(
                     cfg.limits.sessions.min(Semaphore::MAX_PERMITS),
@@ -563,7 +562,7 @@ impl TunnelServer {
                     Ok((socket, from)) => Fed {
                         conn: Conn::tcp(socket),
                         from: from.into(),
-                        source: Source::Ip(from.ip()),
+                        source: Source::ip(from.ip()),
                         admitted: None,
                     },
                     Err(e) => {
@@ -573,9 +572,14 @@ impl TunnelServer {
                     }
                 },
             };
-            let (id, evicted) = self.shared.pending.lock().unwrap().admit(source);
+            let pool = match source {
+                #[cfg(feature = "iroh")]
+                Source::Known(_) => &self.shared.pending_known,
+                _ => &self.shared.pending,
+            };
+            let (id, evicted) = pool.lock().unwrap().admit(source);
             let slot = PendingSlot {
-                shared: self.shared.clone(),
+                pool: pool.clone(),
                 id,
                 evicted,
             };

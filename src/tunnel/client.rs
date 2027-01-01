@@ -906,7 +906,16 @@ impl Session {
                         }
                         TunnelMsg::Close { stream, message } => {
                             if let Some(shell) = shared.take_waiting(stream) {
-                                let _ = shell.send(Err(message));
+                                match shell.send(Err(message)) {
+                                    // `work` has the reason, and fails with it.
+                                    Ok(()) => closed = Some(Instant::now()),
+                                    // It failed before the reason came.
+                                    Err(Err(why)) if failed.is_some() => {
+                                        let why = anyhow!("the server said: {}", escape(&why));
+                                        break Err(Error::new(ErrorKind::Stream, why));
+                                    }
+                                    Err(_) => {}
+                                }
                                 continue;
                             }
                             shared.say_closed(stream, &message);

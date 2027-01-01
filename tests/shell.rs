@@ -399,7 +399,8 @@ async fn a_shell_ends_when_its_permit_is_taken_back() {
         shells.0.store(false, Relaxed);
         handle.recheck(&key.public_key());
         let ended = timeout(LIMIT, run.status).await.unwrap().unwrap();
-        assert!(ended.is_err());
+        let why = format!("{:#}", ended.unwrap_err());
+        assert!(why.contains("no longer permitted"), "{why}");
         timeout(LIMIT, async {
             while alive(pid) {
                 sleep(Duration::from_millis(20)).await;

@@ -123,8 +123,10 @@ pub enum Paths {
     /// Only through the given relays. The other side learns no IP address.
     ///
     /// A server's address names the relay where it is found, which then sees
-    /// the address of whoever connects. So connecting to a server at any
-    /// other relay than the given ones fails.
+    /// the address of whoever connects. So connecting to a server whose
+    /// address names another relay than the given ones, or none, fails. An
+    /// address lookup that the program adds to the endpoint may still find
+    /// other relays, so add none.
     RelayOnly,
 }
 
@@ -160,7 +162,9 @@ impl EndpointHooks for OnlyThrough {
         remote: &'a EndpointAddr,
         _: &'a [u8],
     ) -> BeforeConnectOutcome {
-        match remote.relay_urls().all(|relay| self.0.contains(relay)) {
+        let mut relays = remote.relay_urls().peekable();
+        // Without any, a lookup would say which.
+        match relays.peek().is_some() && relays.all(|relay| self.0.contains(relay)) {
             true => BeforeConnectOutcome::Accept,
             false => BeforeConnectOutcome::Reject,
         }
@@ -218,7 +222,7 @@ impl IrohDialer {
                 ..
             } => anyhow!(
                 "a hook of the endpoint refused it, as it does for a relay-only \
-                 endpoint when the server is at a relay that was not given"
+                 endpoint unless the server is at a relay that was given"
             ),
             e => e.into(),
         })?;
@@ -243,8 +247,11 @@ impl Dial for IrohDialer {
 /// connections itself and uses [`serve_connection`].
 ///
 /// A connection that has not authenticated within 10 seconds is closed, as is
-/// one without a session for 30. At most 256 may be at the first, and then
-/// one more closes the oldest from where the most come.
+/// one without a session for 30, or for 40 if it goes on trying. At most 256
+/// may be at the first, and then one more closes the oldest from where the
+/// most come. A flood from forged addresses can take all of these places, which
+/// keeps new clients out but does nothing to those that are in. [`Incoming::retry`](::iroh::endpoint::Incoming::retry)
+/// is there for a program that accepts connections itself.
 pub async fn serve(endpoint: Endpoint, server: ServerHandle) {
     let config = Arc::new(stranger_config(&endpoint));
     let waiting = Arc::new(Mutex::new(Pending::default()));
@@ -261,14 +268,6 @@ pub async fn serve(endpoint: Endpoint, server: ServerHandle) {
             },
         };
         let source = source(&incoming.remote_addr());
-        // A forged address would take a place for the whole handshake.
-        if matches!(source, Source::Ip(_))
-            && !incoming.remote_addr_validated()
-            && waiting.lock().unwrap().crowded()
-        {
-            let _ = incoming.retry();
-            continue;
-        }
         let place = Place::take(&waiting, source.clone());
         let (config, server) = (config.clone(), server.clone());
         connections.spawn(async move {
@@ -303,7 +302,7 @@ pub async fn serve_connection(connection: Connection, server: &ServerHandle) {
         .paths()
         .iter()
         .find_map(|path| match path.remote_addr() {
-            TransportAddr::Ip(addr) => Some(Source::Ip(addr.ip())),
+            TransportAddr::Ip(addr) => Some(Source::ip(addr.ip())),
             _ => None,
         });
     let source = direct.unwrap_or_else(relayed);
@@ -328,7 +327,7 @@ fn stranger_config(endpoint: &Endpoint) -> ServerConfig {
 /// through a relay count as one: an endpoint's key costs nothing.
 fn source(addr: &IncomingAddr) -> Source {
     match addr {
-        IncomingAddr::Ip(addr) => Source::Ip(addr.ip()),
+        IncomingAddr::Ip(addr) => Source::ip(addr.ip()),
         _ => relayed(),
     }
 }
@@ -443,7 +442,12 @@ async fn carry(
                 let now = Instant::now();
                 if streams.admitted.load(SeqCst) > 0 {
                     until = now + UNUSED;
-                } else if now >= until && (stranger || streams.open.load(SeqCst) == 0) {
+                    continue;
+                }
+                // For a handshake that began just in time.
+                let under_way = !stranger && streams.open.load(SeqCst) > 0;
+                let grace = if under_way { HANDSHAKE_DEADLINE } else { Duration::ZERO };
+                if now >= until + grace {
                     return connection.close(0u32.into(), b"no session");
                 }
                 continue;

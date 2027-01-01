@@ -2,7 +2,7 @@
 //! makes them.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -152,7 +152,7 @@ impl Origin {
     /// Who the connections in their handshake are counted by.
     pub(super) fn source(&self) -> Source {
         match self {
-            Origin::Addr(addr) => Source::Ip(addr.ip()),
+            Origin::Addr(addr) => Source::ip(addr.ip()),
             Origin::Named(name) => Source::Named(name.clone()),
         }
     }
@@ -180,6 +180,17 @@ pub(super) enum Source {
     /// A connection whose peer has authenticated on it before, by its id.
     #[cfg(feature = "iroh")]
     Known(usize),
+}
+
+impl Source {
+    /// One network for IPv6, where each host has the addresses of a whole
+    /// /64 to itself.
+    pub(super) fn ip(addr: IpAddr) -> Self {
+        Source::Ip(match addr.to_canonical() {
+            IpAddr::V6(addr) => Ipv6Addr::from_bits(addr.to_bits() >> 64 << 64).into(),
+            addr => addr,
+        })
+    }
 }
 
 /// Makes a client's connections to a server.
